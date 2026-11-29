@@ -1,0 +1,66 @@
+name: Test build - Windows portable (mirror update)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build_windows_portable:
+    runs-on: windows-2025
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.47.9
+          cache: true
+          cache-key: 'flutter-:os:-:channel:-:version:-:arch:-:hash:-patched-engine'
+
+      - name: Install patched Flutter Windows engine
+        uses: ./.github/actions/patched-flutter-engine
+        with:
+          arch: x64
+
+      - name: Fetch biographies data
+        uses: ./.github/actions/fetch-biographies
+
+      - name: Prepare Flutter dependencies
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dart run tool/generate_search_index.dart
+          dart run tool/generate_settings_l10n.dart
+
+      - name: Build Flutter Windows app
+        shell: pwsh
+        run: |
+          flutter build windows --release "--dart-define=OTZARIA_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stamp installed release
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path pubspec.yaml -Pattern '^version:').Line.Split(' ')[1].Split('+')[0]
+          $tag = & ./tool/version/release_tag.ps1 $version $env:GITHUB_REF $env:GITHUB_RUN_NUMBER
+          dart run tool/release/generate_app_file_manifest.dart --stamp `
+            --tag "$tag" --version "$version" `
+            --dir "build\windows\x64\runner\Release" --architecture x64
+
+      - name: Zip portable build
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath otzaria-windows-portable.zip
+          $marker = Join-Path $env:RUNNER_TEMP 'portable.marker'
+          New-Item -ItemType File -Path $marker -Force | Out-Null
+          Compress-Archive -Path $marker -Update -DestinationPath otzaria-windows-portable.zip
+
+      - name: Upload portable build
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: otzaria-windows-portable-mirror-test
+          path: otzaria-windows-portable.zip
