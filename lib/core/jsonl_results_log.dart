@@ -15,6 +15,9 @@ class JsonlResultsLog {
   final Future<String> Function() resolveDataRoot;
   Future<void> _pending = Future.value();
 
+  /// מסתיים כשכל הכתיבות שכבר בתור נכתבו (או נכשלו).
+  Future<void> get idle => _pending;
+
   Future<void> append(Map<String, Object?> entry) {
     final line = jsonEncode(entry);
     final write = _pending.then((_) => _write(line));

@@ -56,6 +56,9 @@ class LibraryMirrorUpdateResultsLog {
   final JsonlResultsLog _log;
   final DateTime Function() _now;
 
+  /// מסתיים כשכל השורות שכבר בתור נכתבו.
+  Future<void> get idle => _log.idle;
+
   Future<void> append({
     required String? requestId,
     required LibraryMirrorUpdateOutcome outcome,
