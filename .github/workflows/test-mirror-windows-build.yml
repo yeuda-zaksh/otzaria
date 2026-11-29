@@ -8,6 +8,8 @@ on:
 jobs:
   build_windows_portable:
     runs-on: windows-2025
+    permissions:
+      contents: write
     steps:
       - name: Clone repository
         uses: actions/checkout@v7.0.1
