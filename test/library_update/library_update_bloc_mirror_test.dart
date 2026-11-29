@@ -172,7 +172,7 @@ void main() {
       expect(bloc.state.status, LibraryUpdateStatus.idle);
     });
 
-    test('כשל בבדיקה: הודעת מראה, בלי isSourceReachable', () async {
+    test('כשל בבדיקה: הודעת מראה שאינה נסגרת לבד, בלי isSourceReachable', () async {
       final bloc = build(
         network: _FakeService(nonePlan),
         mirror: source(_FakeService(nonePlan, checkError: Exception('boom'))),
@@ -184,7 +184,7 @@ void main() {
       final state = await done;
 
       expect(state.message, LibraryMessages.mirrorUpdateCheckError);
-      expect(state.isCheckFailure, isTrue);
+      expect(state.isCheckFailure, isFalse);
       expect(reachableCalls, 0);
     });
 
