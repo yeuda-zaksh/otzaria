@@ -418,6 +418,8 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
   ) async {
     _deltaWriteStarted = false;
     _activePlan = plan;
+    // השלמה אחרי הורדה מלאה ממשיכה את מה שכבר הוחל; בריצה רגילה הוא ריק.
+    final carried = state;
     try {
       final deltaResult = await _source.library.applyDeltaPlan(
         plan,
@@ -437,9 +439,17 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         status: LibraryUpdateStatus.completed,
         message: 'הספרייה עודכנה לגרסה ${plan.targetVersion}',
         hasUpdate: true,
-        changedBookIds: deltaResult.changedBookIds,
-        requiresFullIndexRefresh: deltaResult.requiresFullIndexRefresh,
-        appliedReleaseTags: releaseTagsOf(plan.deltaSteps),
+        changedBookIds: {
+          ...carried.changedBookIds,
+          ...deltaResult.changedBookIds,
+        },
+        requiresFullIndexRefresh:
+            carried.requiresFullIndexRefresh ||
+            deltaResult.requiresFullIndexRefresh,
+        appliedReleaseTags: [
+          ...carried.appliedReleaseTags,
+          ...releaseTagsOf(plan.deltaSteps),
+        ],
       );
       await _runCompanionAssets(emit, opId, libraryTag: libraryTagOf(plan));
       final completed = _pendingCompleted;
@@ -463,11 +473,20 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
       final applyError = e is PartiallyAppliedLibraryDeltaException
           ? e.cause
           : e;
+      final hasUpdate =
+          carried.hasUpdate || (partial?.hasDatabaseChanges ?? false);
+      final changedBookIds = {
+        ...carried.changedBookIds,
+        ...?partial?.changedBookIds,
+      };
       final requiresFullIndexRefresh =
-          drift != null || (partial?.requiresFullIndexRefresh ?? false);
-      final appliedTags = releaseTagsOf(
-        plan.deltaSteps.take(partial?.appliedSteps ?? 0),
-      );
+          carried.requiresFullIndexRefresh ||
+          drift != null ||
+          (partial?.requiresFullIndexRefresh ?? false);
+      final appliedTags = [
+        ...carried.appliedReleaseTags,
+        ...releaseTagsOf(plan.deltaSteps.take(partial?.appliedSteps ?? 0)),
+      ];
       // כל כשל apply (וגם סטייה שהתגלתה אחרי commit) מנותב להורדה מלאה — אחרת
       // כשל שאינו אי-התאמת תוכן משאיר את המשתמש בלולאת שגיאה עד עדכון אפליקציה.
       final diskFull = _isDiskFull(applyError);
@@ -489,8 +508,8 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
                 _formatSize(fallback.totalDownloadSize),
               ),
               plan: fallback,
-              hasUpdate: partial?.hasDatabaseChanges ?? false,
-              changedBookIds: partial?.changedBookIds ?? const {},
+              hasUpdate: hasUpdate,
+              changedBookIds: changedBookIds,
               requiresFullIndexRefresh: requiresFullIndexRefresh,
               appliedReleaseTags: appliedTags,
             ),
@@ -517,8 +536,8 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
               : dbBusy
               ? LibraryMessages.updateDatabaseBusy
               : 'שגיאה בהחלת העדכון',
-          hasUpdate: partial?.hasDatabaseChanges ?? false,
-          changedBookIds: partial?.changedBookIds ?? const {},
+          hasUpdate: hasUpdate,
+          changedBookIds: changedBookIds,
           requiresFullIndexRefresh: requiresFullIndexRefresh,
           appliedReleaseTags: appliedTags,
           // רענון שנכשל בנעילה אחרי החלה מוצלחת: אין patch שנשמר, והעדכון הוחל.
@@ -582,6 +601,23 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         onProgress: (progress) => _reportProgress(progress, opId),
       );
       if (_isStale(opId)) return;
+      final followUp = plan.followUpDelta;
+      if (followUp != null) {
+        // מסד מלא ישן מהמראה: המסד כבר הוחלף בשלמותו, וה-patches שאחריו
+        // מתווספים לאותה ריצה. מכאן ביטול שוב אפשרי עד הכתיבה הבאה.
+        _fullDownloadDbReplaced = false;
+        emit(
+          state.copyWith(
+            status: LibraryUpdateStatus.downloading,
+            message: 'מוריד עדכון ספרייה',
+            hasUpdate: true,
+            requiresFullIndexRefresh: true,
+            appliedReleaseTags: _withFullDbTag(plan),
+          ),
+        );
+        await _runDelta(followUp, emit, opId);
+        return;
+      }
       _pendingCompleted = state.copyWith(
         status: LibraryUpdateStatus.completed,
         message: 'הספרייה הותקנה מחדש לגרסה ${plan.targetVersion}',

@@ -24,6 +24,7 @@ import 'package:otzaria/empty_library/services/library_space_estimate.dart'
 import 'package:seforim_library_updater/seforim_library_updater.dart'
     hide StreamingPatchDownloader;
 
+import 'library_update_plans.dart';
 import '../services/library_access_gate.dart';
 import '../services/library_db_locks.dart';
 import '../services/library_runtime_refresh_service.dart';
@@ -221,8 +222,7 @@ abstract interface class LibraryUpdateService {
 /// מתזמר את כל תהליך עדכון הספרייה: התאוששות, בדיקת עדכון, הורדה, החלת
 /// patches (אטומית, ב-Isolate), וריענון runtime.
 class LibraryUpdateRepository implements LibraryUpdateService {
-  final LibraryUpdateDiscovery discovery;
-  final LibraryUpdatePlanner planner;
+  final LibraryUpdatePlans plans;
   final LocalDbVersionReader versionReader;
   final PatchDownloader downloader;
   final LibraryDbRecoveryService recovery;
@@ -245,10 +245,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
   final LibraryUpdateLockPolicy lockPolicy;
 
   LibraryUpdateRepository({
-    required this.discovery,
-    this.planner = const LibraryUpdatePlanner(
-      supportedDbSchemaVersion: DatabaseConstants.readableDbSchemaVersion,
-    ),
+    required this.plans,
     this.versionReader = const LocalDbVersionReader(),
     required this.downloader,
     this.recovery = const LibraryDbRecoveryService(),
@@ -356,17 +353,10 @@ class LibraryUpdateRepository implements LibraryUpdateService {
             hasVersionMeta: false,
           )
         : await _readLocalVersion(versionReader, dbPath);
-    final result = await discovery.discover(allowPrerelease: allowPrerelease);
-    return planner.plan(
+    return plans.plan(
+      local: local,
       localDbSizeBytes: _fileSizeOrNull(dbPath),
-      localVersion: local.dbVersion,
-      localSchemaVersion: local.schemaVersion,
-      hasLocalVersionMeta: local.hasVersionMeta,
-      latestVersion: result.latestVersion,
-      latestDbSchemaVersion: result.latestDbSchemaVersion,
-      edges: result.edges,
-      latestFullDbAsset: result.latestFullDbAsset,
-      latestReleaseTag: result.latestReleaseTag,
+      allowPrerelease: allowPrerelease,
     );
   }
 

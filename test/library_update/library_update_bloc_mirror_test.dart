@@ -310,4 +310,88 @@ void main() {
       expect(network.fullCalled, isFalse);
     },
   );
+
+  group('מסד מלא ישן עם השלמה (followUpDelta)', () {
+    final followUp = LibraryUpdatePlan.delta(
+      localVersion: 2,
+      targetVersion: 3,
+      steps: const [],
+    );
+    final fullWithFollowUp = LibraryUpdatePlan.fullDownload(
+      localVersion: 1,
+      targetVersion: 2,
+      asset: const ReleaseAsset(
+        name: 'seforim-schema5.db.zst',
+        downloadUrl: 'https://x/v2',
+        size: 1000,
+      ),
+      releaseTag: 'v2',
+      followUpDelta: followUp,
+    );
+
+    Future<LibraryUpdateState> confirmAndSettle(
+      _FollowUpService service,
+    ) async {
+      final bloc = build(
+        network: _FakeService(nonePlan),
+        mirror: source(service),
+      );
+      addTearDown(bloc.close);
+      final waiting = until(bloc, LibraryUpdateStatus.needsFullConfirmation);
+      await startMirror(bloc);
+      await waiting;
+      final settled = bloc.stream.firstWhere(
+        (s) =>
+            s.status == LibraryUpdateStatus.completed ||
+            s.status == LibraryUpdateStatus.error,
+      );
+      bloc.add(const ConfirmFullDownload());
+      return settled;
+    }
+
+    test('ההשלמה רצה אחרי ההורדה המלאה ונצברת לאותה תוצאה', () async {
+      final service = _FollowUpService(fullWithFollowUp);
+      final result = await confirmAndSettle(service);
+
+      expect(service.fullCalled, isTrue);
+      expect(service.deltaPlans, [same(followUp)]);
+      expect(result.status, LibraryUpdateStatus.completed);
+      expect(result.hasUpdate, isTrue);
+      expect(result.requiresFullIndexRefresh, isTrue);
+      expect(result.appliedReleaseTags, contains('v2'));
+      expect(result.changedBookIds, contains(1));
+    });
+
+    test('כשל בהשלמה אינו מוחק את המסד המלא שכבר הוחל', () async {
+      final service = _FollowUpService(
+        fullWithFollowUp,
+        deltaError: Exception('patch failed'),
+      );
+      final result = await confirmAndSettle(service);
+
+      expect(result.status, LibraryUpdateStatus.error);
+      expect(result.hasUpdate, isTrue);
+      expect(result.requiresFullIndexRefresh, isTrue);
+      expect(result.appliedReleaseTags, contains('v2'));
+    });
+  });
+}
+
+/// מסד מלא ואחריו השלמה: רושם אילו תוכניות דלתא הוחלו.
+class _FollowUpService extends _FakeService {
+  _FollowUpService(super.plan, {this.deltaError});
+
+  final Object? deltaError;
+  final deltaPlans = <LibraryUpdatePlan>[];
+
+  @override
+  Future<LibraryDeltaApplyResult> applyDeltaPlan(
+    LibraryUpdatePlan plan, {
+    LibraryUpdateProgressCallback? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    deltaPlans.add(plan);
+    if (deltaError != null) throw deltaError!;
+    return super.applyDeltaPlan(plan);
+  }
 }
