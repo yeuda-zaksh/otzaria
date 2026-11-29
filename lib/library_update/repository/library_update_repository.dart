@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:otzaria/core/app_paths.dart';
 import 'package:otzaria/core/directory_writability.dart';
 import 'package:otzaria/core/error_log_file.dart';
@@ -265,7 +266,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     bool? isAndroid,
     this.lockPolicy = const LibraryUpdateLockPolicy(),
   }) : isAndroid = isAndroid ?? Platform.isAndroid,
-       fullDbSizeProbe = fullDbSizeProbe ?? _probeReleaseDbSize,
+       fullDbSizeProbe = fullDbSizeProbe ?? probeReleaseDbSize,
        dbPathProvider = dbPathProvider ?? DatabaseConstants.getDatabasePath,
        dataRootProvider = dataRootProvider ?? AppPaths.getDataRootPath,
        nowTimestamp = nowTimestamp ?? (() => DateTime.now().toIso8601String()),
@@ -294,12 +295,16 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     }
   }
 
-  static Future<int?> _probeReleaseDbSize(ReleaseAsset asset) {
+  /// גודל ה-DB המחולץ מכותרת ה-zstd של הנכס, דרך [client] אם ניתן.
+  static Future<int?> probeReleaseDbSize(
+    ReleaseAsset asset, {
+    http.Client? client,
+  }) {
     final split = asset.split;
     final url = split != null && split.parts.isNotEmpty
         ? split.parts.first.downloadUrl
         : asset.downloadUrl;
-    return probeZstdFrameContentSize(url);
+    return probeZstdFrameContentSize(url, client: client);
   }
 
   /// גודל הקובץ, או null כשהוא חסר/ריק — ה-planner מתעלם מגודל לא ידוע.

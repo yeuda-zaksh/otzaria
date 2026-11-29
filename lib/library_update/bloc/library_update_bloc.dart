@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:otzaria/core/messages/common_messages.dart';
@@ -12,6 +13,9 @@ import 'package:otzaria/core/update_source_reachability.dart';
 import 'package:otzaria/data/data_providers/db_read_worker.dart'
     show LibraryDbNotReleased;
 import 'package:otzaria/data/sqlite/sqlite3_api.dart' show SqliteException;
+import 'package:otzaria/library_update/mirror/library_mirror.dart';
+import 'package:otzaria/library_update/mirror/library_mirror_source.dart';
+import 'package:otzaria/library_update/models/library_update_source.dart';
 import 'package:otzaria/library_update/services/companion_assets_service.dart';
 import 'package:otzaria/library_update/services/github_rate_limit.dart';
 import 'package:otzaria/library_update/services/library_db_locks.dart'
@@ -35,6 +39,18 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
   /// אימות ועדכון הקבצים הנלווים (תלמוד, קטלוגים, מילון) בסוף כל עדכון.
   /// null (בבדיקות) — מדלגים.
   final CompanionAssetsService? companionAssets;
+
+  /// בונה את מקור העדכון של מראה בכונן — ניתן להזרקה לבדיקות.
+  final LibraryUpdateSource Function(LibraryMirror mirror) mirrorSource;
+
+  /// מקור הריצה הפעילה או האחרונה; [repository] ו-[companionAssets] הם הרשת.
+  late LibraryUpdateSource _source = _networkSource;
+
+  LibraryUpdateSource get _networkSource => LibraryUpdateSource(
+    library: repository,
+    companions: companionAssets,
+    fromNetwork: true,
+  );
 
   /// קוראים את ההגדרות הרלוונטיות — ניתנים להזרקה לבדיקות.
   final bool Function() isOfflineMode;
@@ -96,6 +112,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     required this.areUpdatesEnabled,
     required this.allowPrerelease,
     this.companionAssets,
+    this.mirrorSource = libraryMirrorUpdateSource,
     this.hasInternet = hasInternetConnection,
     this.isSourceReachable = isUpdateSourceReachable,
     this.onCheckSucceeded,
@@ -105,6 +122,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
        _foregroundWork = foregroundWork ?? ForegroundWork.instance,
        super(const LibraryUpdateState()) {
     on<StartLibraryUpdate>(_onStart);
+    on<StartLibraryMirrorUpdate>(_onStartMirror);
     on<ConfirmFullDownload>(_onConfirmFull);
     on<ConfirmHeavyDelta>(_onConfirmHeavyDelta);
     on<DeclineFullDownload>(_onDeclineFull);
@@ -216,7 +234,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     }
     final plan = _activePlan;
     final canResume =
-        plan != null && await repository.hasResumableDownload(plan);
+        plan != null && await _source.library.hasResumableDownload(plan);
     if (isClosed || _isStale(opId)) return;
     emit(
       LibraryUpdateState(
@@ -248,10 +266,32 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
       emit(const LibraryUpdateState(message: 'עדכוני ספרים מושבתים'));
       return;
     }
+    _source = _networkSource;
+    await _check(emit, automatic: event.automatic);
+  }
 
+  Future<void> _onStartMirror(
+    StartLibraryMirrorUpdate event,
+    Emitter<LibraryUpdateState> emit,
+  ) async {
+    // בדיקה אוטומטית בעלייה לא תבלע בקשה מפורשת; ריצה שהמשתמש התחיל, או
+    // ריצה שכבר כתבה ל-DB, ממשיכות.
+    final busy =
+        state.isBusy &&
+        (_userInitiated || _pendingCompleted != null || !_canCancel(state));
+    event.started.complete(!busy);
+    if (busy) return;
+    _source = mirrorSource(event.mirror);
+    await _check(emit, automatic: false);
+  }
+
+  Future<void> _check(
+    Emitter<LibraryUpdateState> emit, {
+    required bool automatic,
+  }) async {
     final opId = ++_operationId;
     _heavyDeltaNotice = false;
-    _userInitiated = !event.automatic;
+    _userInitiated = !automatic;
     _resetProgressThrottle();
     emit(
       const LibraryUpdateState(
@@ -261,12 +301,13 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     );
 
     try {
-      final plan = await repository.checkForUpdate(
+      final plan = await _source.library.checkForUpdate(
         allowPrerelease: allowPrerelease(),
       );
       // אם המשתמש ביטל/התחיל ריצה חדשה במהלך הבדיקה — לא להמשיך.
       if (_isStale(opId)) return;
-      onCheckSucceeded?.call();
+      // החותמת מתזמנת את הבדיקה מהרשת בעלייה; בדיקה מהכונן אינה דוחה אותה.
+      if (_source.fromNetwork) onCheckSucceeded?.call();
       switch (plan.kind) {
         case LibraryUpdatePlanKind.none:
           final assetsChanged =
@@ -346,6 +387,14 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     String message,
     Object error,
   ) async {
+    if (!_source.fromNetwork) {
+      return LibraryUpdateState(
+        status: LibraryUpdateStatus.error,
+        message: LibraryMessages.mirrorUpdateCheckError,
+        errorMessage: _errorDetail(error),
+        isCheckFailure: true,
+      );
+    }
     if (await isSourceReachable()) {
       return LibraryUpdateState(
         status: LibraryUpdateStatus.error,
@@ -370,7 +419,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     _deltaWriteStarted = false;
     _activePlan = plan;
     try {
-      final deltaResult = await repository.applyDeltaPlan(
+      final deltaResult = await _source.library.applyDeltaPlan(
         plan,
         isCancelled: () => _isStale(opId),
         onProgress: (progress) {
@@ -487,7 +536,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
   /// הבטחת המשך רק כשהכשל הוא קטיעת רשת והמוריד אכן ימשיך מקובץ חלקי.
   Future<bool> _canResumeAfter(Object error, LibraryUpdatePlan plan) async =>
       PatchDownloader.isTransientNetworkError(error) &&
-      await repository.hasResumableDownload(plan);
+      await _source.library.hasResumableDownload(plan);
 
   String _applyMismatchReason(PatchApplyException error) {
     if (!error.isContentMismatch) return LibraryMessages.deltaApplyFailed;
@@ -526,7 +575,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
       ),
     );
     try {
-      await repository.applyFullDownload(
+      await _source.library.applyFullDownload(
         plan,
         isCancelled: () => _isStale(opId),
         onDbReplaced: () => _fullDownloadDbReplaced = true,
@@ -642,7 +691,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     int opId, {
     String? libraryTag,
   }) async {
-    final service = companionAssets;
+    final service = _source.companions;
     if (service == null) return false;
     try {
       return await service.verifyAndUpdate(
