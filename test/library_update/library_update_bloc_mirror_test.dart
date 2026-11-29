@@ -374,6 +374,96 @@ void main() {
       expect(result.requiresFullIndexRefresh, isTrue);
       expect(result.appliedReleaseTags, contains('v2'));
     });
+
+    test('דלתא כבדה מציעה את החלופה שהמתכנן צירף, כולל ההשלמה', () async {
+      final heavy = LibraryUpdatePlan.delta(
+        localVersion: 1,
+        targetVersion: 3,
+        steps: const [],
+        heavyDeltaReason: 'ארוך',
+        fullDownloadFallback: fullWithFollowUp,
+      );
+      final service = _FollowUpService(heavy);
+      final bloc = build(
+        network: _FakeService(nonePlan),
+        mirror: source(service),
+      );
+      addTearDown(bloc.close);
+
+      final choice = until(bloc, LibraryUpdateStatus.needsRouteChoice);
+      await startMirror(bloc);
+      await choice;
+      final done = until(bloc, LibraryUpdateStatus.completed);
+      bloc.add(const ConfirmFullDownload());
+      final result = await done;
+
+      expect(service.fullCalled, isTrue);
+      expect(service.deltaPlans, [same(followUp)]);
+      expect(result.appliedReleaseTags, contains('v2'));
+    });
+  });
+
+  group('ריצה שהתחילה מהמראה נשארת במראה', () {
+    test('"נסה שוב" אחרי כשל בודק שוב את המראה ולא את הרשת', () async {
+      final network = _FakeService(nonePlan);
+      final mirrorService = _FakeService(
+        nonePlan,
+        checkError: const LibraryMirrorException('חסר'),
+      );
+      final bloc = build(network: network, mirror: source(mirrorService));
+      addTearDown(bloc.close);
+
+      final failed = until(bloc, LibraryUpdateStatus.error);
+      await startMirror(bloc);
+      await failed;
+      expect(bloc.isMirrorRun, isTrue);
+
+      final again = until(bloc, LibraryUpdateStatus.error);
+      bloc.add(const RetryLibraryUpdate());
+      await again;
+
+      expect(mirrorService.checkCalls, 2);
+      expect(network.checkCalls, 0);
+    });
+
+    test('בדיקה אוטומטית אינה מוחקת אישור הורדה מלאה שממתין', () async {
+      final network = _FakeService(nonePlan);
+      final bloc = build(
+        network: network,
+        mirror: source(_FakeService(fullPlan)),
+        offline: false,
+        updatesEnabled: true,
+      );
+      addTearDown(bloc.close);
+
+      final waiting = until(bloc, LibraryUpdateStatus.needsFullConfirmation);
+      await startMirror(bloc);
+      await waiting;
+      bloc.add(const StartLibraryUpdate(automatic: true));
+      await pump();
+
+      expect(bloc.state.status, LibraryUpdateStatus.needsFullConfirmation);
+      expect(network.checkCalls, 0);
+    });
+
+    test('ריצת רשת מחזירה את isMirrorRun ל-false', () async {
+      final bloc = build(
+        network: _FakeService(nonePlan),
+        mirror: source(_FakeService(nonePlan)),
+        offline: false,
+        updatesEnabled: true,
+      );
+      addTearDown(bloc.close);
+
+      final first = until(bloc, LibraryUpdateStatus.completed);
+      await startMirror(bloc);
+      await first;
+      final second = until(bloc, LibraryUpdateStatus.completed);
+      bloc.add(const StartLibraryUpdate());
+      await second;
+
+      expect(bloc.isMirrorRun, isFalse);
+    });
   });
 }
 
