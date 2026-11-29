@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:otzaria/core/external_uri_router.dart';
 import 'package:otzaria/core/messages/library_messages.dart';
 import 'package:otzaria/library_update/bloc/library_update_bloc.dart';
@@ -35,6 +36,23 @@ class LibraryMirrorUpdateCoordinator {
 
   /// `true` כשהעדכון התחיל.
   Future<bool> handle(UpdateLibraryFromMirrorAction action) async {
+    try {
+      return await _handle(action);
+    } catch (error, stackTrace) {
+      // המבקש ממתין לשורה סופית; כשל לא צפוי לא ישאיר אותו ממתין לעולם.
+      debugPrint('Mirror library update failed: $error\n$stackTrace');
+      await _log
+          .append(
+            requestId: action.requestId,
+            outcome: LibraryMirrorUpdateOutcome.failed,
+            message: LibraryMessages.mirrorUpdateCheckError,
+          )
+          .catchError((Object _) {});
+      return false;
+    }
+  }
+
+  Future<bool> _handle(UpdateLibraryFromMirrorAction action) async {
     final requestId = action.requestId;
     Future<void> fail(LibraryMirrorUpdateOutcome outcome, String message) {
       showError(message);

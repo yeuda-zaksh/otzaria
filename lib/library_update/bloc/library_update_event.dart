@@ -26,6 +26,12 @@ class StartLibraryMirrorUpdate extends LibraryUpdateEvent {
   final Completer<bool> started;
 }
 
+/// "נסה שוב" / "המשך" מתוך הודעת העדכון: בודק שוב באותו מקור שבו רצה העדכון
+/// האחרון (רשת או מראה).
+class RetryLibraryUpdate extends LibraryUpdateEvent {
+  const RetryLibraryUpdate();
+}
+
 /// אישור המשתמש לבצע הורדה מלאה (אחרי שהוצג גודל ההורדה).
 class ConfirmFullDownload extends LibraryUpdateEvent {
   const ConfirmFullDownload();

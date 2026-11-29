@@ -1110,8 +1110,11 @@ class MainWindowScreenState extends State<MainWindowScreen>
     final navigation = context.read<NavigationBloc>();
     final loaded = navigation.state.hasCheckedLibrary
         ? navigation.state
-        : await navigation.stream.firstWhere((s) => s.hasCheckedLibrary);
-    return mounted && !loaded.isLibraryEmpty;
+        : await navigation.stream.firstWhere(
+            (s) => s.hasCheckedLibrary,
+            orElse: () => navigation.state,
+          );
+    return mounted && loaded.hasCheckedLibrary && !loaded.isLibraryEmpty;
   }
 
   /// מריץ את עדכון הספרייה וממתין לסיומו, כולל ריענון הספרייה שאחריו.
@@ -3261,6 +3264,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
                   unawaited(
                     LibraryChangesNotes.instance.afterLibraryUpdate(
                       state.appliedReleaseTags,
+                      fetch: !context.read<LibraryUpdateBloc>().isMirrorRun,
                     ),
                   );
                 }
@@ -3460,7 +3464,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
               final item = libraryUpdateWorkStatusItem(
                 state,
                 onRetry: () => context.read<LibraryUpdateBloc>().add(
-                  const StartLibraryUpdate(),
+                  const RetryLibraryUpdate(),
                 ),
                 onChooseDelta: () => context.read<LibraryUpdateBloc>().add(
                   const ConfirmHeavyDelta(),

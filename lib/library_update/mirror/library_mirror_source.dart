@@ -1,5 +1,5 @@
 import 'package:otzaria/data/constants/database_constants.dart';
-import 'package:otzaria/library_update/models/library_update_source.dart';
+import 'package:otzaria/library_update/repository/library_update_source.dart';
 import 'package:otzaria/library_update/repository/library_update_repository.dart';
 import 'package:otzaria/library_update/services/streaming_patch_downloader.dart';
 import 'package:seforim_library_updater/seforim_library_updater.dart'

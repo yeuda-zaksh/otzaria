@@ -159,7 +159,7 @@ abstract class LibraryMessages {
   static const String mirrorUpdateConfirmTitle = 'עדכון הספרייה מהכונן';
 
   static String mirrorUpdateConfirmBody(String path) =>
-      'תוכנת העדכון הלא-מקוון ביקשה לעדכן את הספרייה מהעדכונים שבתיקייה '
+      'התבקש עדכון של הספרייה מהעדכונים שבתיקייה '
       '\u2066$path\u2069. העדכון ייקרא מהכונן בלבד, בלי חיבור לאינטרנט.';
 
   static const String mirrorUpdateConfirm = 'עדכון';

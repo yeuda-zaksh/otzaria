@@ -31,6 +31,8 @@ import '../services/library_runtime_refresh_service.dart';
 import '../services/streaming_patch_downloader.dart';
 import '../services/update_sqlite_setup.dart';
 
+export 'library_update_plans.dart';
+
 /// שלבי תהליך העדכון — לתצוגת הודעות למשתמש.
 enum LibraryUpdatePhase {
   checking,

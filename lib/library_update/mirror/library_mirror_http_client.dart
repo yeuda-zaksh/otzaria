@@ -51,10 +51,15 @@ class LibraryMirrorHttpClient extends http.BaseClient {
     }
     final repository = mirror.repository(segments[1], segments[2]);
     if (repository == null) return _status(request, 404);
-    final releases = await _releases.putIfAbsent(
-      repository.releasesPath,
-      () => _readReleases(repository.releasesPath),
-    );
+    final path = repository.releasesPath;
+    final List<Map<String, dynamic>> releases;
+    try {
+      releases = await (_releases[path] ??= _readReleases(path));
+    } on LibraryMirrorException {
+      // קריאה שנכשלה לא נשמרת: ניסיון חוזר קורא שוב מהכונן.
+      _releases.remove(path);
+      rethrow;
+    }
 
     final rest = segments.sublist(4);
     final Object? body = switch (rest) {

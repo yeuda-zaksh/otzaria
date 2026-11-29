@@ -9,7 +9,7 @@ import 'package:otzaria/library_update/bloc/library_update_bloc.dart';
 import 'package:otzaria/library_update/mirror/library_mirror.dart';
 import 'package:otzaria/library_update/mirror/library_mirror_update_coordinator.dart';
 import 'package:otzaria/library_update/mirror/library_mirror_update_results_log.dart';
-import 'package:otzaria/library_update/models/library_update_source.dart';
+import 'package:otzaria/library_update/repository/library_update_source.dart';
 import 'package:otzaria/library_update/repository/library_update_repository.dart';
 import 'package:path/path.dart' as p;
 import 'package:seforim_library_updater/seforim_library_updater.dart';
