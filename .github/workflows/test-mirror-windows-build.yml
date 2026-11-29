@@ -56,10 +56,12 @@ jobs:
       - name: Zip portable build
         shell: pwsh
         run: |
-          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath otzaria-windows-portable.zip
-          $marker = Join-Path $env:RUNNER_TEMP 'portable.marker'
-          New-Item -ItemType File -Path $marker -Force | Out-Null
-          Compress-Archive -Path $marker -Update -DestinationPath otzaria-windows-portable.zip
+          New-Item -ItemType File -Path "build\windows\x64\runner\Release\portable.marker" -Force | Out-Null
+          7z a -tzip -mx=5 otzaria-windows-portable.zip ".\build\windows\x64\runner\Release\*"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          7z t otzaria-windows-portable.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash otzaria-windows-portable.zip -Algorithm SHA256 | Format-List
 
       - name: Upload portable build
         uses: actions/upload-artifact@v7.0.2
