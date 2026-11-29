@@ -1,6 +1,8 @@
 name: Test build - Windows portable (mirror update)
 
 on:
+  push:
+    branches: [test/mirror-update-build]
   workflow_dispatch:
 
 jobs:
