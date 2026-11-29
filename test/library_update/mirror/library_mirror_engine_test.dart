@@ -98,7 +98,7 @@ void main() {
 
   group('תכנון מהמראה', () {
     const base = 'https://github.com/Otzaria/SeforimLibrary/releases/download';
-    const fullUrl = '$base/v2/seforim-schema5.db.zst';
+    const fullUrl = '$base/v2/seforim.db.zst';
     const manifestUrl = '$base/v3/patch-v2-v3.db.zst.manifest.json';
     const patchUrl = '$base/v3/patch-v2-v3.db.zst';
     const local = LocalDbVersion(
