@@ -1949,7 +1949,7 @@ void main() {
       Future<void> Function()? sqliteTempDirectoryInitializer,
     }) => LibraryUpdateRepository(
       fullDbSizeProbe: (_) async => null,
-      discovery: _unusedDiscovery(),
+      plans: NetworkLibraryUpdatePlans(_unusedDiscovery()),
       downloader: _PatchMapDownloader(
         patches ?? {'patch-1-2.db': patchPath},
       ),
