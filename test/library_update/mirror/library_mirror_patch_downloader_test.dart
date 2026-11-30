@@ -7,6 +7,7 @@ import 'package:otzaria/library_update/mirror/library_mirror.dart';
 import 'package:otzaria/library_update/mirror/library_mirror_http_client.dart';
 import 'package:otzaria/library_update/mirror/library_mirror_patch_downloader.dart';
 import 'package:otzaria/library_update/services/streaming_patch_downloader.dart';
+import 'package:otzaria/utils/file/zstd_stream_extractor.dart';
 import 'package:otzaria/utils/file/zstd_stream_extractor_io.dart';
 import 'package:path/path.dart' as p;
 import 'package:seforim_library_updater/seforim_library_updater.dart'
