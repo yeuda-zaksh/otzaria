@@ -2297,7 +2297,11 @@ void main() {
       ]);
     });
 
-    tearDown(() => AppPaths.debugOverrideDataRootPath(null));
+    tearDown(() async {
+      // שורת ה-timing נכתבת ברקע; בלי המתנה היא יוצרת logs/ אחרי ניקוי התיקייה.
+      await ErrorLogFile.flushPending(timeout: const Duration(seconds: 30));
+      AppPaths.debugOverrideDataRootPath(null);
+    });
 
     _StagingDownloader downloader({
       Future<void> Function(String file, bool Function()? isCancelled)? onFetch,
