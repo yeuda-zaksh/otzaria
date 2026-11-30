@@ -37,6 +37,16 @@ class StreamingPatchDownloader extends updater.StreamingPatchDownloader {
         stallTimeout: stallTimeout,
       );
 
+  /// למחלקה שמחליפה את אופן קריאת הקובץ ממקור שלא ברשת; הלקוח נשאר של הקורא.
+  StreamingPatchDownloader.withClient(http.Client httpClient)
+    : this._(
+        createDownloadClient(httpClient),
+        false,
+        ZstdStreamExtractor.extractVerifiedToFile,
+        const Duration(seconds: 20),
+        const Duration(seconds: 30),
+      );
+
   final http.Client _client;
   final bool _ownsClient;
 

@@ -141,6 +141,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
   int _lastStepIndex = -1;
   String? _lastStage;
   bool _lastWaitingForWifi = false;
+  bool _lastSourceReleased = false;
 
   // onProgress נורה על כל chunk רשת; פליטת state לכל chunk מציפה את ה-UI
   // בבניות-מחדש ומאיטה את כל התוכנה. שינוי שלב/סיום עוברים תמיד.
@@ -150,12 +151,14 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         p.stepIndex != _lastStepIndex ||
         p.stage != _lastStage ||
         p.waitingForWifi != _lastWaitingForWifi ||
+        p.sourceReleased != _lastSourceReleased ||
         (p.bytesTotal != null && p.bytesDownloaded == p.bytesTotal);
     if (!_throttleAllows(structural: structural)) return;
     _lastPhase = p.phase;
     _lastStepIndex = p.stepIndex;
     _lastStage = p.stage;
     _lastWaitingForWifi = p.waitingForWifi;
+    _lastSourceReleased = p.sourceReleased;
     add(_LibraryUpdateProgressed(p, opId));
   }
 
@@ -176,6 +179,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     _lastPhase = null;
     _lastStepIndex = -1;
     _lastStage = null;
+    _lastSourceReleased = false;
   }
 
   @override
@@ -941,6 +945,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         bytesDownloaded: p.bytesDownloaded,
         bytesTotal: p.bytesTotal,
         applyProgress: p.applyProgress,
+        sourceReleased: p.sourceReleased,
       ),
     );
   }

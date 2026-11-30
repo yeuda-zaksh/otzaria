@@ -117,6 +117,7 @@ class _RunFollower {
   bool _active = false;
   bool _waitingForUser = false;
   bool _finished = false;
+  bool _sourceReleasedLogged = false;
   Future<void> Function()? onFinished;
 
   void start() {
@@ -126,6 +127,10 @@ class _RunFollower {
 
   void onState(LibraryUpdateState state) {
     if (!_active || _finished) return;
+    if (state.sourceReleased && !_sourceReleasedLogged) {
+      _sourceReleasedLogged = true;
+      _append(LibraryMirrorUpdateOutcome.sourceReleased);
+    }
     final outcome = switch (state.status) {
       // ריצה תמיד נפתחת ב-checking; אחרי המתנה למשתמש זו ריצה אחרת.
       LibraryUpdateStatus.checking when _waitingForUser =>
