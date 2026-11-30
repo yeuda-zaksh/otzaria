@@ -65,14 +65,39 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash otzaria-windows-portable.zip -Algorithm SHA256 | Format-List
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          .\installer\install_inno_setup.ps1
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup 6\ISCC.exe" -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $iscc) { throw 'ISCC.exe not found after installation' }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build regular installer
+        shell: pwsh
+        run: |
+          # ההתקנה הרגילה אסור שתהיה ניידת, ובלי ספריית ההתקנה (כמו build_library_assets שנכשל).
+          Remove-Item "build\windows\x64\runner\Release\portable.marker" -Force -ErrorAction SilentlyContinue
+          .\installer\download_bundled_plugins.ps1 -Platform windows
+          & ./tool/release/fetch_assistant_art.ps1
+          & "$env:ISCC" installer\otzaria.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Regular installer build failed' }
+          Get-ChildItem installer\otzaria-*-windows.exe | ForEach-Object {
+            Write-Host "$($_.Name) $($_.Length) bytes"
+            Get-FileHash $_.FullName -Algorithm SHA256 | Format-List
+          }
+
       - name: Publish as a prerelease (direct download)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $sha = (Get-FileHash otzaria-windows-portable.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installer = Get-ChildItem installer\otzaria-*-windows.exe | Select-Object -First 1
+          if (-not $installer) { throw 'installer not found' }
           $tag = "test-mirror-update-$env:GITHUB_RUN_NUMBER"
-          gh release create $tag otzaria-windows-portable.zip `
+          $notes = "מתקין: $($installer.Name)`nSHA-256 מתקין: $((Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant())`nSHA-256 נייד: $((Get-FileHash otzaria-windows-portable.zip -Algorithm SHA256).Hash.ToLowerInvariant())"
+          gh release create $tag $installer.FullName otzaria-windows-portable.zip `
             --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
-            --prerelease --title "בדיקת עדכון מהכונן (אוצריא נייד)" `
-            --notes "SHA-256: $sha"
+            --prerelease --title "בדיקת עדכון מהכונן (אוצריא)" `
+            --notes $notes
