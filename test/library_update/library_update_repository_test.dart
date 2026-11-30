@@ -16,6 +16,9 @@ import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/data/data_providers/database_library_provider.dart';
 import 'package:otzaria/data/data_providers/db_read_worker.dart';
 import 'package:otzaria/data/data_providers/sqlite_data_provider.dart';
+import 'package:otzaria/library_update/mirror/library_mirror.dart';
+import 'package:otzaria/library_update/mirror/library_mirror_http_client.dart';
+import 'package:otzaria/library_update/mirror/library_mirror_patch_downloader.dart';
 import 'package:otzaria/library_update/repository/library_update_repository.dart';
 import 'package:otzaria/library_update/services/library_access_gate.dart';
 import 'package:otzaria/library_update/services/library_db_locks.dart';
@@ -2252,9 +2255,11 @@ void main() {
     late String patch23;
     late LibraryUpdatePlan twoSteps;
     final events = <LibraryUpdateProgress>[];
+    final order = <String>[];
 
     setUp(() {
       events.clear();
+      order.clear();
       AppPaths.debugOverrideDataRootPath(tmp.path);
       dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
       final expected2 = p.join(tmp.path, 'expected2.db');
@@ -2299,7 +2304,7 @@ void main() {
     }) => _StagingDownloader({
       'patch-1-2.db': patch12,
       'patch-2-3.db': patch23,
-    }, onFetch: onFetch);
+    }, onFetch: onFetch, order: order);
 
     LibraryUpdateRepository build(
       PatchDownloader downloader, {
@@ -2342,10 +2347,10 @@ void main() {
         await gate.reached.future.timeout(const Duration(seconds: 10));
         await _waitUntil(() => fetcher.settled.contains('patch-2-3.db'));
         // הצעד הראשון עוד מוחזק לפני ההחלה, וההבאה כבר הסתיימה: הדיווח שלה
-        // הושתק, והמקור כבר מסומן כמשוחרר.
+        // הושתק, והמקור עוד לא משוחרר כי צעד אחד נשאר להחיל.
         expect(fetcher.started, ['patch-1-2.db', 'patch-2-3.db']);
         expect(events.where((e) => e.stepIndex == 1), isEmpty);
-        await _waitUntil(() => events.any((e) => e.sourceReleased));
+        expect(events.any((e) => e.sourceReleased), isFalse);
         expect(_readSourceName(dbPath), 'old');
 
         gate.release.complete();
@@ -2374,19 +2379,19 @@ void main() {
         ).applyDeltaPlan(twoSteps, onProgress: events.add);
 
         await gate.reached.future.timeout(const Duration(seconds: 10));
-        await Future<void>.delayed(const Duration(milliseconds: 150));
-        expect(fetcher.started, ['patch-1-2.db']);
-
+        order.add('release');
         gate.release.complete();
         final result = await update;
 
         expect(result.appliedSteps, 2);
-        expect(fetcher.started, ['patch-1-2.db', 'patch-2-3.db']);
+        expect(order, [
+          'fetch patch-1-2.db',
+          'release',
+          'fetch patch-2-3.db',
+        ]);
         expect(events.every((e) => !e.sourceReleased), isTrue);
-        final log = await readLog();
-        expect(log, contains('Library update timing'));
-        expect(log, contains('pipeline=sequential'));
-        expect(log, isNot(contains('waited for prefetch')));
+        // עדכון מהרשת אינו כותב ל-errors.txt.
+        expect(await readLog(), isNot(contains('Library update timing')));
       },
       timeout: const Timeout(Duration(seconds: 60)),
     );
@@ -2524,9 +2529,8 @@ void main() {
       () async {
         var calls = 0;
         final gate = _StepGateRecovery(2);
-        final fetcher = downloader();
         final update = build(
-          fetcher,
+          downloader(),
           recovery: gate,
           // שתי הקריאות הראשונות לצעד הראשון, השלישית והרביעית להבאה המוקדמת.
           diskSpace: (_) async {
@@ -2539,15 +2543,20 @@ void main() {
         ).applyDeltaPlan(twoSteps);
 
         await gate.reached.future.timeout(const Duration(seconds: 10));
-        await Future<void>.delayed(const Duration(milliseconds: 150));
-        expect(fetcher.started, ['patch-1-2.db']);
+        order.add('release');
         gate.release.complete();
         final result = await update;
 
         expect(result.appliedSteps, 2);
-        expect(fetcher.started, ['patch-1-2.db', 'patch-2-3.db']);
-        final log = await readLog();
-        expect(log, contains('prefetch skipped: space for two not proven'));
+        expect(order, [
+          'fetch patch-1-2.db',
+          'release',
+          'fetch patch-2-3.db',
+        ]);
+        expect(
+          await readLog(),
+          contains('prefetch skipped: space for two not proven'),
+        );
       },
       timeout: const Timeout(Duration(seconds: 60)),
     );
@@ -2556,19 +2565,83 @@ void main() {
       'מקום פנוי לא ידוע אינו הוכחה: אין הבאה מוקדמת',
       () async {
         final gate = _StepGateRecovery(2);
-        final fetcher = downloader();
         final update = build(
-          fetcher,
+          downloader(),
           recovery: gate,
           diskSpace: (_) async => DiskSpaceInfo.unknown,
         ).applyDeltaPlan(twoSteps);
 
         await gate.reached.future.timeout(const Duration(seconds: 10));
-        await Future<void>.delayed(const Duration(milliseconds: 150));
-        expect(fetcher.started, ['patch-1-2.db']);
+        order.add('release');
         gate.release.complete();
 
         expect((await update).appliedSteps, 2);
+        expect(order, [
+          'fetch patch-1-2.db',
+          'release',
+          'fetch patch-2-3.db',
+        ]);
+        expect(
+          await readLog(),
+          contains('prefetch skipped: space for two not proven'),
+        );
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'המקור משוחרר רק כשההחלה של הצעד האחרון מתחילה',
+      () async {
+        final gate = _StepGateRecovery(3);
+        final update = build(
+          downloader(),
+          recovery: gate,
+        ).applyDeltaPlan(twoSteps, onProgress: events.add);
+
+        await gate.reached.future.timeout(const Duration(seconds: 10));
+        expect(_readSourceName(dbPath), 'new');
+        expect(events.any((e) => e.sourceReleased), isTrue);
+        gate.release.complete();
+        await update;
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'חילוץ ישיר מהכונן אינו סופר עותק דחוס במקום הפנוי',
+      () async {
+        final emptyMirror = LibraryMirror.parse(tmp.path, {
+          'formatVersion': 1,
+          'repositories': <String, Object?>{},
+          'files': <String, Object?>{},
+        });
+        Future<void> run(PatchDownloader fetcher) => build(
+          fetcher,
+          pipeline: LibraryUpdatePipeline.sequential,
+          // ישיר: 2000 מחולץ + 2000 WAL; עם עותק דחוס: 1000 נוספים.
+          diskSpace: (_) async =>
+              const DiskSpaceInfo(volumeId: 'V:', freeBytes: 4500),
+        ).applyDeltaPlan(_deltaPlan(size: 1000, uncompressedSize: 2000));
+
+        await expectLater(
+          run(
+            LibraryMirrorPatchDownloader(
+              mirror: emptyMirror,
+              httpClient: LibraryMirrorHttpClient(emptyMirror),
+            ),
+          ),
+          throwsA(isNot(isA<LibraryUpdateDiskSpaceException>())),
+        );
+        await expectLater(
+          run(
+            StreamingPatchDownloader(
+              httpClient: MockClient.streaming(
+                (request, bodyStream) async => throw StateError('אסור להוריד'),
+              ),
+            ),
+          ),
+          throwsA(isA<LibraryUpdateDiskSpaceException>()),
+        );
       },
       timeout: const Timeout(Duration(seconds: 60)),
     );
@@ -2604,17 +2677,37 @@ void main() {
         await expectLater(
           build(
             downloader(),
-            pipeline: LibraryUpdatePipeline.sequential,
             applier: const _BusyApplier(busyToVersion: 2),
           ).applyDeltaPlan(twoSteps),
           throwsA(isA<LibraryUpdateDatabaseBusyException>()),
         );
 
-        final log = await readLog();
         expect(
-          log,
+          await readLog(),
           contains('Exception: failed: LibraryUpdateDatabaseBusyException'),
         );
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'ביטול נרשם ב-timing כ-cancelled ולא ככשל',
+      () async {
+        var cancelled = false;
+        final fetcher = downloader(
+          onFetch: (file, _) async {
+            cancelled = true;
+          },
+        );
+
+        await expectLater(
+          build(fetcher).applyDeltaPlan(twoSteps, isCancelled: () => cancelled),
+          throwsA(isA<PatchDownloadCancelled>()),
+        );
+
+        final log = await readLog();
+        expect(log, contains('Exception: cancelled'));
+        expect(log, isNot(contains('failed: PatchDownloadCancelled')));
       },
       timeout: const Timeout(Duration(seconds: 60)),
     );
@@ -4181,12 +4274,13 @@ LibraryUpdatePlan _deltaPlan({
 
 /// מחזיר patch מקומי לפי שם הקובץ, ורושם מתי כל הבאה התחילה והסתיימה.
 class _StagingDownloader extends PatchDownloader {
-  _StagingDownloader(this.patchPaths, {this.onFetch})
+  _StagingDownloader(this.patchPaths, {this.onFetch, this.order})
     : super(decompress: (b) async => b);
 
   final Map<String, String> patchPaths;
   final Future<void> Function(String file, bool Function()? isCancelled)?
   onFetch;
+  final List<String>? order;
   final started = <String>[];
 
   /// הבאות שהסתיימו, בהצלחה או בכשל.
@@ -4202,6 +4296,7 @@ class _StagingDownloader extends PatchDownloader {
     bool Function()? isCancelled,
   }) async {
     started.add(patchFile.file);
+    order?.add('fetch ${patchFile.file}');
     try {
       onProgress?.call(1, 1);
       await onFetch?.call(patchFile.file, isCancelled);

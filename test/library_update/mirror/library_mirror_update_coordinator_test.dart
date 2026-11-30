@@ -247,6 +247,23 @@ void main() {
     expect(outcomes(l), isNot(contains('source_released')));
   });
 
+  test('כשל אחרי שחרור והצעת הורדה מלאה: הכונן נדרש שוב', () async {
+    final withFallback = LibraryUpdatePlan.delta(
+      localVersion: 1,
+      targetVersion: 3,
+      steps: const [],
+      fullDownloadFallback: fullPlan,
+    );
+    final c = build(mirrorService: _ReleaseThenDriftService(withFallback));
+    expect(await c.handle(action), isTrue);
+
+    final l = await lines(3);
+    expect(outcomes(l), ['started', 'source_released', 'waiting_for_user']);
+    expect([for (final e in l) e['final']], [false, false, false]);
+    expect(bloc.state.status, LibraryUpdateStatus.needsFullConfirmation);
+    expect(bloc.state.sourceReleased, isFalse);
+  });
+
   test('הורדה מלאה וסירוב: waiting_for_user ואז declined', () async {
     final c = build(mirrorService: _FakeService(fullPlan));
     expect(await c.handle(action), isTrue);
@@ -322,5 +339,28 @@ class _ReleasingService extends _FakeService {
     );
     await finish;
     return const LibraryDeltaApplyResult(changedBookIds: {1});
+  }
+}
+
+/// מדווח שחרור ואז נכשל בסטיית תוכן, כך שה-BLoC מציע הורדה מלאה.
+class _ReleaseThenDriftService extends _FakeService {
+  _ReleaseThenDriftService(super.plan);
+
+  @override
+  Future<LibraryDeltaApplyResult> applyDeltaPlan(
+    LibraryUpdatePlan plan, {
+    LibraryUpdateProgressCallback? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    onProgress?.call(
+      const LibraryUpdateProgress(
+        phase: LibraryUpdatePhase.applying,
+        sourceReleased: true,
+      ),
+    );
+    throw const LibraryDeltaContentDriftException(
+      driftedTables: ['books'],
+      appliedResult: LibraryDeltaApplyResult(appliedSteps: 1),
+    );
   }
 }

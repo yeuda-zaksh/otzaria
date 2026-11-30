@@ -127,6 +127,7 @@ class _RunFollower {
 
   void onState(LibraryUpdateState state) {
     if (!_active || _finished) return;
+    // נכתב פעם אחת; waiting_for_user אחריו פירושו שהכונן נדרש שוב.
     if (state.sourceReleased && !_sourceReleasedLogged) {
       _sourceReleasedLogged = true;
       _append(LibraryMirrorUpdateOutcome.sourceReleased);

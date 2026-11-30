@@ -50,6 +50,9 @@ class StreamingPatchDownloader extends updater.StreamingPatchDownloader {
   final http.Client _client;
   final bool _ownsClient;
 
+  /// `false` כשה-patch נקרא ישירות מהמקור ואין עותק דחוס בקאש.
+  bool get stagesCompressedCopy => true;
+
   @override
   void dispose() {
     super.dispose();

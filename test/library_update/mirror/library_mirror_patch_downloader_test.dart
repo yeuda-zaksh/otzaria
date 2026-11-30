@@ -78,29 +78,33 @@ void main() {
     },
   );
 
-  LibraryMirrorPatchDownloader build(LibraryMirror source) =>
-      LibraryMirrorPatchDownloader(
-        mirror: source,
-        httpClient: LibraryMirrorHttpClient(source),
-        extractor:
-            (
-              sourcePath,
-              outputPath, {
-              required maxOutputBytes,
-              isCancelled,
-              onProgress,
-            }) {
-              sources.add(sourcePath);
-              return decompressSourceVerifiedForTest(
-                sourcePath,
-                outputPath,
-                lib!,
-                maxOutputBytes: maxOutputBytes,
-                isCancelled: isCancelled,
-                onBytesWritten: onProgress,
-              );
-            },
-      );
+  /// [afterRead] מדמה כונן שהשתנה באמצע הקריאה: משנה את מה שהמחלץ דיווח.
+  LibraryMirrorPatchDownloader build(
+    LibraryMirror source, {
+    SourceVerifiedExtraction Function(SourceVerifiedExtraction)? afterRead,
+  }) => LibraryMirrorPatchDownloader(
+    mirror: source,
+    httpClient: LibraryMirrorHttpClient(source),
+    extractor:
+        (
+          sourcePath,
+          outputPath, {
+          required maxOutputBytes,
+          isCancelled,
+          onProgress,
+        }) async {
+          sources.add(sourcePath);
+          final result = await decompressSourceVerifiedForTest(
+            sourcePath,
+            outputPath,
+            lib!,
+            maxOutputBytes: maxOutputBytes,
+            isCancelled: isCancelled,
+            onBytesWritten: onProgress,
+          );
+          return afterRead?.call(result) ?? result;
+        },
+  );
 
   Future<String> extract(
     LibraryMirrorPatchDownloader downloader, {
@@ -258,6 +262,40 @@ void main() {
       ),
       throwsA(isA<PatchDownloadCancelled>()),
     );
+
+    expect(leftovers(), isEmpty);
+    expect(File(p.join(cache.path, 'patch-v1-v2.db')).existsSync(), isFalse);
+  }, skip: skip);
+
+  test('כונן שגדל באמצע הקריאה: גודל הקלט שנקרא נדחה בלי פלט', () async {
+    final grown = build(
+      mirror(),
+      afterRead: (r) => SourceVerifiedExtraction(
+        bytesWritten: r.bytesWritten,
+        sha256: r.sha256,
+        sourceBytes: r.sourceBytes + 1,
+        sourceSha256: r.sourceSha256,
+      ),
+    );
+
+    await expectLater(extract(grown), throwsA(isA<PatchDownloadException>()));
+
+    expect(leftovers(), isEmpty);
+    expect(File(p.join(cache.path, 'patch-v1-v2.db')).existsSync(), isFalse);
+  }, skip: skip);
+
+  test('כונן ששונה באמצע הקריאה: sha256 שנקרא נדחה בלי פלט', () async {
+    final changed = build(
+      mirror(),
+      afterRead: (r) => SourceVerifiedExtraction(
+        bytesWritten: r.bytesWritten,
+        sha256: r.sha256,
+        sourceBytes: r.sourceBytes,
+        sourceSha256: 'c' * 64,
+      ),
+    );
+
+    await expectLater(extract(changed), throwsA(isA<PatchDownloadException>()));
 
     expect(leftovers(), isEmpty);
     expect(File(p.join(cache.path, 'patch-v1-v2.db')).existsSync(), isFalse);

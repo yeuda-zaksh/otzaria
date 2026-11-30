@@ -18,10 +18,8 @@ typedef SourceVerifyingExtractor = Future<SourceVerifiedExtraction> Function(
   void Function(int bytesWritten)? onProgress,
 });
 
-/// מחלץ patch ישירות מקובץ הכונן, בלי להעתיק אותו קודם לקאש: ה-sha256 והגודל
-/// של הקובץ הדחוס, והגודל וה-sha256 של הפלט, נבדקים כולם בקריאה אחת.
-///
-/// כתובת שאינה במראה עוברת למנגנון הרגיל, שמחזיר עליה 404 מלקוח המראה.
+/// מחלץ patch ישירות מקובץ הכונן, בלי עותק בקאש; הקלט והפלט נבדקים בקריאה
+/// אחת. כתובת שאינה במראה עוברת למנגנון הרגיל (404).
 class LibraryMirrorPatchDownloader extends StreamingPatchDownloader {
   LibraryMirrorPatchDownloader({
     required this.mirror,
@@ -31,6 +29,9 @@ class LibraryMirrorPatchDownloader extends StreamingPatchDownloader {
        super.withClient(httpClient);
 
   final LibraryMirror mirror;
+
+  @override
+  bool get stagesCompressedCopy => false;
   final SourceVerifyingExtractor _extract;
 
   @override
@@ -137,6 +138,7 @@ class LibraryMirrorPatchDownloader extends StreamingPatchDownloader {
             : (written) => reportExtraction(written, total),
       );
       _throwIfCancelled(isCancelled);
+      // ה-sha256 של הקלט ידוע רק בסוף: מקור פגום נדחה אחרי חילוץ עד maxOutputBytes.
       if (result.sourceBytes != patchFile.size) {
         throw PatchDownloadException(
           messages.localFileSizeMismatch(

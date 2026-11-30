@@ -104,15 +104,16 @@ class LibraryUpdateRunProgress {
 
   void call(LibraryUpdateProgress progress) {
     _last = progress;
-    _callback?.call(_sourceReleased ? progress.withSourceReleased() : progress);
+    _callback?.call(
+      _sourceReleased ? progress.copyWith(sourceReleased: true) : progress,
+    );
   }
 
-  /// מכאן אין עוד קריאה מהמקור. הדיווח האחרון נשלח שוב עם הסימון, כי הדיווח
-  /// הבא עלול להתעכב בזמן שהכונן כבר פנוי.
+  /// מכאן אין עוד קריאה מהמקור; הדיווח האחרון נשלח שוב עם הסימון.
   void releaseSource() {
     if (_sourceReleased) return;
     _sourceReleased = true;
     final last = _last;
-    if (last != null) _callback?.call(last.withSourceReleased());
+    if (last != null) _callback?.call(last.copyWith(sourceReleased: true));
   }
 }
