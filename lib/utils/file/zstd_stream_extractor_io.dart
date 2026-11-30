@@ -41,6 +41,42 @@ Future<FileExtractionResult> extractVerifiedToFile(
       _fileInIsolate(archivePath, outputPath, port, maxOutputBytes, true),
 );
 
+Future<SourceVerifiedExtraction> extractSourceVerifiedToFile(
+  String archivePath,
+  String outputPath, {
+  required int maxOutputBytes,
+  bool Function()? isCancelled,
+  void Function(int bytesWritten)? onProgress,
+}) => _runWithProgress(
+  onBytesWritten: onProgress,
+  isCancelled: isCancelled,
+  cleanupCompleted: () => File(outputPath).delete(),
+  runInIsolate: (port) =>
+      _sourceVerifiedInIsolate(archivePath, outputPath, port, maxOutputBytes),
+);
+
+Future<_WorkerOutcome<SourceVerifiedExtraction>> _sourceVerifiedInIsolate(
+  String archivePath,
+  String outputPath,
+  SendPort progress,
+  int maxOutputBytes,
+) => Isolate.run(
+  () => _workerOutcome(
+    progress,
+    () async =>
+        await _decompressWithLib(
+              archivePath,
+              outputPath,
+              openZstandardLib(),
+              progressPort: progress,
+              maxOutputBytes: maxOutputBytes,
+              hashOutput: true,
+              hashSource: true,
+            )
+            as SourceVerifiedExtraction,
+  ),
+);
+
 // רק פרמטרים הניתנים להעברה נלכדים ב-closure של ה-isolate.
 Future<_WorkerOutcome<FileExtractionResult>> _fileInIsolate(
   String archivePath,
@@ -217,6 +253,26 @@ Future<FileExtractionResult> decompressForTest(
   hashOutput: hashOutput,
 );
 
+Future<SourceVerifiedExtraction> decompressSourceVerifiedForTest(
+  String archivePath,
+  String outputPath,
+  DynamicLibrary lib, {
+  int? maxOutputBytes,
+  bool Function()? isCancelled,
+  void Function(int)? onBytesWritten,
+}) async =>
+    await _decompressWithLib(
+          archivePath,
+          outputPath,
+          lib,
+          maxOutputBytes: maxOutputBytes,
+          isCancelled: isCancelled,
+          onBytesWritten: onBytesWritten,
+          hashOutput: true,
+          hashSource: true,
+        )
+        as SourceVerifiedExtraction;
+
 Future<void> extractTarForTest(
   String archivePath,
   String outputDir,
@@ -240,6 +296,7 @@ Future<FileExtractionResult> _decompressWithLib(
   bool Function()? isCancelled,
   void Function(int)? onBytesWritten,
   bool hashOutput = false,
+  bool hashSource = false,
 }) async {
   if (maxOutputBytes != null && maxOutputBytes < 0) {
     throw ArgumentError.value(maxOutputBytes, 'maxOutputBytes');
@@ -256,9 +313,11 @@ Future<FileExtractionResult> _decompressWithLib(
   }
   final cancellation = _WorkerCancellation(progressPort, isCancelled);
   Sha256Stream? hasher;
+  Sha256Stream? sourceHasher;
   var ownsOutput = false;
   try {
     hasher = hashOutput ? Sha256Stream() : null;
+    sourceHasher = hashSource ? Sha256Stream() : null;
     cancellation.check();
     final outputRaf = await outFile.open(mode: FileMode.writeOnly);
     ownsOutput = true;
@@ -266,24 +325,41 @@ Future<FileExtractionResult> _decompressWithLib(
     try {
       progressPort?.send(0);
       onBytesWritten?.call(0);
-      await _decodeFile(archivePath, dylib, progressPort, (output) async {
-        cancellation.check();
-        if (maxOutputBytes != null &&
-            output.length > maxOutputBytes - totalWritten) {
-          throw ZstdOutputLimitExceeded(maxOutputBytes);
-        }
-        await outputRaf.writeFrom(output);
-        hasher?.add(output);
-        totalWritten += output.length;
-        progressPort?.send(totalWritten);
-        onBytesWritten?.call(totalWritten);
-        cancellation.check();
-      }, checkCancelled: cancellation.check);
+      final sourceBytes = await _decodeFile(
+        archivePath,
+        dylib,
+        progressPort,
+        (output) async {
+          cancellation.check();
+          if (maxOutputBytes != null &&
+              output.length > maxOutputBytes - totalWritten) {
+            throw ZstdOutputLimitExceeded(maxOutputBytes);
+          }
+          await outputRaf.writeFrom(output);
+          hasher?.add(output);
+          totalWritten += output.length;
+          progressPort?.send(totalWritten);
+          onBytesWritten?.call(totalWritten);
+          cancellation.check();
+        },
+        checkCancelled: cancellation.check,
+        sourceHasher: sourceHasher,
+      );
       await outputRaf.flush();
       cancellation.check();
-      return FileExtractionResult(
+      final outputSha256 = hasher?.close() ?? '';
+      final source = sourceHasher;
+      if (source == null) {
+        return FileExtractionResult(
+          bytesWritten: totalWritten,
+          sha256: outputSha256,
+        );
+      }
+      return SourceVerifiedExtraction(
         bytesWritten: totalWritten,
-        sha256: hasher?.close() ?? '',
+        sha256: outputSha256,
+        sourceBytes: sourceBytes,
+        sourceSha256: source.close(),
       );
     } finally {
       await outputRaf.close();
@@ -299,6 +375,7 @@ Future<FileExtractionResult> _decompressWithLib(
     rethrow;
   } finally {
     hasher?.dispose();
+    sourceHasher?.dispose();
     cancellation.close();
   }
 }
@@ -365,12 +442,14 @@ void _throwIfCancelled(bool Function()? isCancelled) {
   if (isCancelled?.call() ?? false) throw const PatchDownloadCancelled();
 }
 
-Future<void> _decodeFile(
+/// מחזיר את מספר בתי הקלט שנקראו; [sourceHasher] מקבל אותם בדיוק.
+Future<int> _decodeFile(
   String archivePath,
   DynamicLibrary dylib,
   SendPort? progressPort,
   Future<void> Function(Uint8List output) onOutput, {
   required void Function() checkCancelled,
+  Sha256Stream? sourceHasher,
 }) async {
   checkCancelled();
   final decoder = ZstdStreamDecoder(dylib);
@@ -387,6 +466,7 @@ Future<void> _decodeFile(
       checkCancelled();
       if (bytesRead == 0) break;
       totalRead += bytesRead;
+      sourceHasher?.addSlice(buffer, 0, bytesRead);
       await decoder.add(Uint8List.sublistView(buffer, 0, bytesRead), onOutput);
       if (progressPort != null && totalBytes > 0) {
         final progress = totalRead / totalBytes;
@@ -398,6 +478,7 @@ Future<void> _decodeFile(
     }
     decoder.close();
     checkCancelled();
+    return totalRead;
   } finally {
     decoder.dispose();
     await inputRaf?.close();

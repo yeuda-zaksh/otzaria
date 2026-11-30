@@ -19,6 +19,10 @@ enum LibraryMirrorUpdateOutcome {
   /// העדכון ממתין לבחירת המשתמש (הורדה מלאה או מסלול ארוך).
   waitingForUser('waiting_for_user'),
 
+  /// אפשר לנתק את הכונן; נכתב פעם אחת, לא סופי. `waiting_for_user` שאחריו
+  /// פירושו שהכונן נדרש שוב.
+  sourceReleased('source_released'),
+
   completed('completed'),
   upToDate('up_to_date'),
   blocked('blocked'),
@@ -33,7 +37,8 @@ enum LibraryMirrorUpdateOutcome {
 
   bool get isFinal =>
       this != LibraryMirrorUpdateOutcome.started &&
-      this != LibraryMirrorUpdateOutcome.waitingForUser;
+      this != LibraryMirrorUpdateOutcome.waitingForUser &&
+      this != LibraryMirrorUpdateOutcome.sourceReleased;
 }
 
 /// יומן התוצאות שהמעדכן הלא-מקוון קורא אחרי שביקש עדכון מהכונן. שורה לכל
