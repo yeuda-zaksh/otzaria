@@ -10,11 +10,15 @@ import 'package:otzaria/search/magic_dictionary_downloader.dart';
 import 'package:otzaria/tools/biographies/data/biographies_downloader.dart';
 import 'package:path/path.dart' as p;
 
+import 'library_mirror.dart';
 import 'mirror_companion_delivery_store.dart';
 
 /// סימון הגרסה של פריט נלווה במראה: ה-digest של הנכס, ובהיעדרו תג ה-release.
 class CompanionMarker {
   const CompanionMarker({required this.tag, this.digest});
+
+  /// פריט שאין לו תג, רק תוכן.
+  const CompanionMarker.content(String sha256) : tag = sha256, digest = sha256;
 
   final String tag;
   final String? digest;
@@ -40,13 +44,12 @@ class MirrorCompanionProbe {
   final Future<String?> Function() installed;
 }
 
-/// מונע הורדה אחורה מכונן ישן. השוואת סימונים נכונה ברשת, שם "העדכני" הוא
-/// תמיד החדש ביותר, אבל כונן עלול להיות ישן ממה שאוצריא כבר רעננה מהרשת, וסימון
-/// שונה אינו סימון ישן.
-///
-/// פריט מוצע מהמראה רק כשהוא חסר או לא שלם, או כשהמראה שונה גם ממה שמותקן וגם
-/// ממה שכבר נמסר מהכונן. הקטלוג משווה מספר גרסה סדור בעצמו, ולכן אין לו probe
-/// והוא תמיד מוצע.
+class _AbsentOnMirror implements Exception {
+  const _AbsentOnMirror();
+}
+
+/// מונע הורדה אחורה מכונן ישן: פריט מוצע כשהוא חסר או שהמראה שונה גם ממה
+/// שמותקן וגם ממה שנמסר ממנו. פריט בלי probe (הקטלוג) תמיד מוצע.
 class MirrorCompanionGate implements CompanionItemGate {
   MirrorCompanionGate({
     required this.deliveries,
@@ -60,28 +63,30 @@ class MirrorCompanionGate implements CompanionItemGate {
   static bool shouldOffer({
     required CompanionMarker mirror,
     required String? installed,
-    required String? delivered,
+    required Iterable<String> delivered,
   }) =>
       installed == null ||
-      !(mirror.matches(installed) || mirror.matches(delivered));
+      !(mirror.matches(installed) || delivered.any(mirror.matches));
 
   @override
   Future<bool> offers(CompanionItem item) async {
+    _offered.remove(item);
     final probe = _probes[item];
     if (probe == null) return true;
-    final CompanionMarker mirror;
-    try {
-      mirror = await probe.onMirror();
-    } on Exception catch (e) {
-      debugPrint('[MirrorCompanions] $item is not on the drive: $e');
-      return false;
-    }
+    final mirror = await _readMirror(item, probe);
+    if (mirror == null) return false;
+    final installed = await probe.installed();
+    final delivered = await deliveries.read(item);
     final offer = shouldOffer(
       mirror: mirror,
-      installed: await probe.installed(),
-      delivered: await deliveries.read(item),
+      installed: installed,
+      delivered: delivered,
     );
-    if (offer) _offered[item] = mirror;
+    if (offer) {
+      _offered[item] = mirror;
+    } else if (mirror.matches(installed) && !delivered.any(mirror.matches)) {
+      await _record(item, mirror);
+    }
     return offer;
   }
 
@@ -89,19 +94,48 @@ class MirrorCompanionGate implements CompanionItemGate {
   Future<void> settle(CompanionItem item) async {
     final mirror = _offered.remove(item);
     if (mirror == null) return;
+    final String? installed;
     try {
-      if (mirror.matches(await _probes[item]!.installed())) {
-        await deliveries.record(item, mirror.record);
-      }
+      installed = await _probes[item]!.installed();
     } on Exception catch (e) {
+      debugPrint('[MirrorCompanions] reading installed $item failed: $e');
+      return;
+    }
+    if (mirror.matches(installed)) await _record(item, mirror);
+  }
+
+  /// `null` כשהפריט אינו במראה; כשל בקריאת הכונן עצמו נזרק כ-
+  /// [CompanionSourceUnreadable].
+  Future<CompanionMarker?> _readMirror(
+    CompanionItem item,
+    MirrorCompanionProbe probe,
+  ) async {
+    try {
+      return await probe.onMirror();
+    } on LibraryMirrorException catch (e) {
+      throw CompanionSourceUnreadable(e);
+    } on FileSystemException catch (e) {
+      throw CompanionSourceUnreadable(e);
+    } on TypeError catch (e) {
+      debugPrint('[MirrorCompanions] $item is malformed on the drive: $e');
+      return null;
+    } on Exception catch (e) {
+      debugPrint('[MirrorCompanions] $item is not on the drive: $e');
+      return null;
+    }
+  }
+
+  Future<void> _record(CompanionItem item, CompanionMarker mirror) async {
+    try {
+      await deliveries.record(item, mirror.record);
+    } on FileSystemException catch (e) {
       debugPrint('[MirrorCompanions] recording $item failed: $e');
     }
   }
 }
 
-/// השירות לריצת עדכון מהמראה: אותם מורידים של אוצריא, כשכל בקשה עוברת ב-
-/// [client], מאחורי [MirrorCompanionGate]. וקטורי החיפוש הסמנטי אינם נכללים —
-/// הם יורדים מהרשת.
+/// השירות לריצת עדכון מהמראה: כל בקשה עוברת ב-[client] מאחורי
+/// [MirrorCompanionGate]. וקטורי החיפוש הסמנטי יורדים מהרשת ואינם כלולים.
 CompanionAssetsService libraryMirrorCompanionAssets(
   http.Client client, {
   MirrorCompanionDeliveryStore? deliveries,
@@ -182,6 +216,26 @@ CompanionAssetsService libraryMirrorCompanionAssets(
             final downloader = biographies();
             try {
               return await downloader.usableInstalledTag();
+            } finally {
+              downloader.dispose();
+            }
+          },
+        ),
+        CompanionItem.authorLinks: MirrorCompanionProbe(
+          onMirror: () async {
+            final downloader = biographies();
+            try {
+              final sha256 = await downloader.fetchAuthorLinksSha256();
+              if (sha256 == null) throw const _AbsentOnMirror();
+              return CompanionMarker.content(sha256);
+            } finally {
+              downloader.dispose();
+            }
+          },
+          installed: () async {
+            final downloader = biographies();
+            try {
+              return await downloader.installedAuthorLinksSha256();
             } finally {
               downloader.dispose();
             }

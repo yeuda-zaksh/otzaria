@@ -106,6 +106,9 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
   // הריצה החדשה תדווח אותו, אחרת הריענון/אינדוקס אובדים.
   bool _unreportedAssetsChange = false;
 
+  // הקבצים הנלווים של הריצה האחרונה לא נבדקו כי המקור לא נקרא.
+  bool _companionsUnreadable = false;
+
   LibraryUpdateBloc({
     required this.repository,
     required this.isOfflineMode,
@@ -356,7 +359,9 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
           emit(
             LibraryUpdateState(
               status: LibraryUpdateStatus.completed,
-              message: assetsChanged ? 'הספרייה עודכנה' : 'הספרייה מעודכנת',
+              message: _withCompanionsWarning(
+                assetsChanged ? 'הספרייה עודכנה' : 'הספרייה מעודכנת',
+              ),
               hasUpdate: assetsChanged,
               sourceReleased: state.sourceReleased,
             ),
@@ -796,12 +801,14 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     int opId, {
     String? libraryTag,
   }) async {
+    _companionsUnreadable = false;
     final service = _source.companions;
     if (service == null) return false;
     try {
-      return await service.verifyAndUpdate(
+      final changed = await service.verifyAndUpdate(
         libraryReleaseTag: libraryTag,
         isCancelled: () => _isStale(opId),
+        onSourceUnreadable: () => _companionsUnreadable = true,
         onStatus: (message, phase) {
           if (_isStale(opId)) return;
           emit(
@@ -833,6 +840,13 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
           );
         },
       );
+      final pending = _pendingCompleted;
+      if (pending != null && _companionsUnreadable) {
+        _pendingCompleted = pending.copyWith(
+          message: _withCompanionsWarning(pending.message),
+        );
+      }
+      return changed;
     } catch (e, st) {
       _logUpdateError('companionAssets', e, st);
       return false;
@@ -840,6 +854,10 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
       await _releaseSourceAfterCompanions(emit, opId);
     }
   }
+
+  String _withCompanionsWarning(String message) => _companionsUnreadable
+      ? LibraryMessages.mirrorCompanionsUnreadable(message)
+      : message;
 
   /// ההערות עוד נקראות מהכונן, לכן הן יורדות לפני השחרור.
   Future<void> _releaseSourceAfterCompanions(
@@ -850,6 +868,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     final tags = (_pendingCompleted ?? state).appliedReleaseTags;
     final fetchNotes = _source.fetchChangesNotes;
     if (fetchNotes != null && tags.isNotEmpty) {
+      emit(state.copyWith(message: LibraryMessages.mirrorReadingChangesNotes));
       try {
         await fetchNotes(tags);
       } catch (e, st) {

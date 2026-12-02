@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:otzaria/core/messages/library_messages.dart';
 import 'package:otzaria/library_update/bloc/library_update_bloc.dart';
 import 'package:otzaria/library_update/mirror/library_mirror.dart';
 import 'package:otzaria/library_update/repository/library_update_repository.dart';
@@ -16,9 +17,12 @@ final _mirror = LibraryMirror.parse('mirror-root', {
 
 /// מדווח שחרור מקור בסוף שרשרת ה-DB, כמו הריפוזיטורי האמיתי.
 class _ReleasingService implements LibraryUpdateService {
-  _ReleasingService(this.plan);
+  _ReleasingService(this.plan, {this.lateProgressAfter});
 
   final LibraryUpdatePlan plan;
+
+  /// דיווח התקדמות מאוחר, אחרי שהשרשרת כבר חזרה, בלי שחרור מקור.
+  final Duration? lateProgressAfter;
 
   @override
   Future<LibraryUpdatePlan> checkForUpdate({
@@ -38,6 +42,18 @@ class _ReleasingService implements LibraryUpdateService {
         sourceReleased: true,
       ),
     );
+    final late = lateProgressAfter;
+    if (late != null) {
+      Timer(
+        late,
+        () => onProgress?.call(
+          const LibraryUpdateProgress(
+            phase: LibraryUpdatePhase.applying,
+            totalSteps: 1,
+          ),
+        ),
+      );
+    }
     return const LibraryDeltaApplyResult(changedBookIds: {1});
   }
 
@@ -62,10 +78,17 @@ class _ReleasingService implements LibraryUpdateService {
 
 /// נלווים שנעצרים עד ש-[proceed] מושלם, ורושמים אם המקור כבר שוחרר.
 class _GatedCompanions extends CompanionAssetsService {
-  _GatedCompanions(this.stateOf, this.proceed);
+  _GatedCompanions(
+    this.stateOf,
+    this.proceed, {
+    this.error,
+    this.sourceUnreadable = false,
+  });
 
   final LibraryUpdateState Function() stateOf;
   final Completer<void> proceed;
+  final Object? error;
+  final bool sourceUnreadable;
   final started = Completer<void>();
   bool? releasedWhileReading;
 
@@ -75,12 +98,16 @@ class _GatedCompanions extends CompanionAssetsService {
     void Function(int received, int? total)? onDownloadProgress,
     bool Function()? isCancelled,
     String? libraryReleaseTag,
+    void Function()? onSourceUnreadable,
   }) async {
     started.complete();
+    onStatus?.call('בודק מילון חיפוש', CompanionAssetPhase.checking);
     // דיווחי ההתקדמות של השרשרת מגיעים ל-BLoC כאירועים נפרדים.
     await Future<void>.delayed(const Duration(milliseconds: 30));
     releasedWhileReading = stateOf().sourceReleased;
     await proceed.future;
+    if (error != null) throw error!;
+    if (sourceUnreadable) onSourceUnreadable?.call();
     return false;
   }
 }
@@ -244,5 +271,145 @@ void main() {
     bloc.add(const ConfirmFullDownload());
 
     expect((await done).sourceReleased, isTrue);
+  });
+
+  test('הורדת ההערות מציגה הודעת התקדמות לפני השחרור', () async {
+    final proceed = Completer<void>()..complete();
+    String? messageWhenFetching;
+    late LibraryUpdateBloc bloc;
+    bloc = build(
+      LibraryUpdateSource(
+        library: _ReleasingService(fullPlan),
+        companions: _GatedCompanions(() => bloc.state, proceed),
+        fetchChangesNotes: (tags) async {
+          messageWhenFetching = bloc.state.message;
+        },
+        fromNetwork: false,
+      ),
+    );
+    addTearDown(bloc.close);
+
+    final waiting = until(bloc, LibraryUpdateStatus.needsFullConfirmation);
+    await startMirror(bloc);
+    await waiting;
+    final done = until(bloc, LibraryUpdateStatus.completed);
+    bloc.add(const ConfirmFullDownload());
+    await done;
+
+    expect(messageWhenFetching, LibraryMessages.mirrorReadingChangesNotes);
+  });
+
+  test('ביטול בזמן הנלווים: completed בלי שחרור וההערות אינן נקראות', () async {
+    final proceed = Completer<void>();
+    final fetched = <List<String>>[];
+    late LibraryUpdateBloc bloc;
+    final companions = _GatedCompanions(() => bloc.state, proceed);
+    bloc = build(
+      LibraryUpdateSource(
+        library: _ReleasingService(fullPlan),
+        companions: companions,
+        fetchChangesNotes: (tags) async => fetched.add(tags),
+        fromNetwork: false,
+      ),
+    );
+    addTearDown(bloc.close);
+    final states = <LibraryUpdateState>[];
+    final subscription = bloc.stream.listen(states.add);
+    addTearDown(subscription.cancel);
+
+    final waiting = until(bloc, LibraryUpdateStatus.needsFullConfirmation);
+    await startMirror(bloc);
+    await waiting;
+    bloc.add(const ConfirmFullDownload());
+    await companions.started.future.timeout(const Duration(seconds: 5));
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    final done = until(bloc, LibraryUpdateStatus.completed);
+    bloc.add(const CancelLibraryUpdate());
+    final completed = await done;
+    proceed.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+
+    expect(completed.hasUpdate, isTrue);
+    expect(states.any((s) => s.sourceReleased), isFalse);
+    expect(fetched, isEmpty);
+  });
+
+  test('כשל בנלווים עצמם אינו מונע את השחרור', () async {
+    final proceed = Completer<void>()..complete();
+    late LibraryUpdateBloc bloc;
+    bloc = build(
+      LibraryUpdateSource(
+        library: _ReleasingService(nonePlan),
+        companions: _GatedCompanions(
+          () => bloc.state,
+          proceed,
+          error: StateError('drive gone'),
+        ),
+        fromNetwork: false,
+      ),
+    );
+    addTearDown(bloc.close);
+
+    final done = until(bloc, LibraryUpdateStatus.completed);
+    await startMirror(bloc);
+
+    expect((await done).sourceReleased, isTrue);
+  });
+
+  test('דיווח התקדמות מאוחר אינו מבטל שחרור שכבר נפלט', () async {
+    final proceed = Completer<void>()..complete();
+    late LibraryUpdateBloc bloc;
+    bloc = build(
+      LibraryUpdateSource(
+        library: _ReleasingService(
+          deltaPlan,
+          lateProgressAfter: const Duration(milliseconds: 150),
+        ),
+        companions: _GatedCompanions(() => bloc.state, proceed),
+        fromNetwork: false,
+      ),
+    );
+    addTearDown(bloc.close);
+    final states = <LibraryUpdateState>[];
+    final subscription = bloc.stream.listen(states.add);
+    addTearDown(subscription.cancel);
+
+    final done = until(bloc, LibraryUpdateStatus.completed);
+    await startMirror(bloc);
+    await done;
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+
+    final afterCompleted = states.skip(
+      states.indexWhere((s) => s.status == LibraryUpdateStatus.completed) + 1,
+    );
+    expect(afterCompleted, isNotEmpty);
+    expect(afterCompleted.every((s) => s.sourceReleased), isTrue);
+  });
+
+  test('מקור שלא נקרא: ההודעה אינה טוענת שהנלווים נבדקו', () async {
+    final proceed = Completer<void>()..complete();
+    late LibraryUpdateBloc bloc;
+    bloc = build(
+      LibraryUpdateSource(
+        library: _ReleasingService(nonePlan),
+        companions: _GatedCompanions(
+          () => bloc.state,
+          proceed,
+          sourceUnreadable: true,
+        ),
+        fromNetwork: false,
+      ),
+    );
+    addTearDown(bloc.close);
+
+    final done = until(bloc, LibraryUpdateStatus.completed);
+    await startMirror(bloc);
+    final completed = await done;
+
+    expect(
+      completed.message,
+      LibraryMessages.mirrorCompanionsUnreadable('הספרייה מעודכנת'),
+    );
+    expect(completed.sourceReleased, isTrue);
   });
 }

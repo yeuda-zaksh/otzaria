@@ -186,6 +186,13 @@ abstract class LibraryMessages {
       'הקובץ \u2066$name\u2069 חסר או קטוע בכונן. '
       'הורד את העדכונים לכונן מחדש.';
 
+  /// [message] הוא סיכום העדכון; הקבצים הנלווים לא נבדקו כי הכונן לא נקרא.
+  static String mirrorCompanionsUnreadable(String message) =>
+      '$message — קריאת הקבצים הנלווים מהכונן נכשלה, ולכן הם לא נבדקו';
+
+  static const String mirrorReadingChangesNotes =
+      'קורא מהכונן את פירוט השינויים';
+
   static const String updateDownloadError = 'שגיאה בהורדת העדכון';
 
   static const String updateInstallerLaunchError = 'שגיאה בהפעלת מתקין העדכון';

@@ -10,10 +10,8 @@ import 'library_mirror_companions.dart';
 import 'library_mirror_http_client.dart';
 import 'library_mirror_patch_downloader.dart';
 
-/// מקור עדכון מהמראה שבכונן: התכנון לפי המדיניות שבנתה את המראה, וההורדה
-/// והאימות כמו בעדכון מהרשת, כשכל בקשה נענית מהכונן — גם של הקבצים הנלווים
-/// וההערות. ה-patches נקראים ישירות מהכונן אל המחלץ, והבא מוכן בזמן שהנוכחי
-/// מוחל.
+/// מקור עדכון מהמראה שבכונן: תכנון לפי מדיניות המראה, והורדה ואימות כמו ברשת,
+/// כשכל בקשה (גם נלווים והערות) נענית מהכונן.
 LibraryUpdateSource libraryMirrorUpdateSource(
   LibraryMirror mirror, {
   LibraryChangesNotes? notes,

@@ -294,10 +294,11 @@ void main() {
         reason: client.urls.join('\n'),
       );
       final store = deliveries();
-      expect(await store.read(CompanionItem.talmud), talmud);
-      expect(await store.read(CompanionItem.dictionary), dictionary);
-      expect(await store.read(CompanionItem.biographies), 'v1');
-      expect(await store.read(CompanionItem.catalog), isNull);
+      expect(await store.read(CompanionItem.talmud), [talmud]);
+      expect(await store.read(CompanionItem.dictionary), [dictionary]);
+      expect(await store.read(CompanionItem.biographies), ['v1']);
+      expect(await store.read(CompanionItem.authorLinks), hasLength(1));
+      expect(await store.read(CompanionItem.catalog), isEmpty);
     });
 
     test('כונן בלי הפריטים: מדלגים בשקט ולא נוגעים בהתקנה', () async {
@@ -356,7 +357,61 @@ void main() {
 
       expect(extractions, hasLength(1));
       expect(readFile(p.join(talmudDir(), '.version')), talmud);
-      expect(await deliveries().read(CompanionItem.talmud), talmud);
+      expect(await deliveries().read(CompanionItem.talmud), [talmud]);
+    });
+
+    test('סימון שווה למראה נרשם כנמסר, וקידום מהרשת לא מציע אותו שוב', () async {
+      final talmud = addTalmud();
+      installTalmud(talmud);
+
+      await service().verifyAndUpdate();
+      expect(await deliveries().read(CompanionItem.talmud), [talmud]);
+
+      installTalmud('newer-digest-from-network');
+      await service().verifyAndUpdate();
+
+      expect(extractions, isEmpty);
+      expect(
+        readFile(p.join(talmudDir(), '.version')),
+        'newer-digest-from-network',
+      );
+    });
+
+    test('כונן ישן אחרי כונן חדש שנמסר: לא יורד אחורה', () async {
+      final older = addTalmud();
+      await deliveries().record(CompanionItem.talmud, older);
+      await deliveries().record(CompanionItem.talmud, 'newer-drive-digest');
+      installTalmud('newer-drive-digest');
+
+      await service().verifyAndUpdate();
+
+      expect(extractions, isEmpty);
+      expect(readFile(p.join(talmudDir(), '.version')), 'newer-drive-digest');
+    });
+
+    test('כשל בקריאת הכונן מדווח ואינו נחשב כפריט שחסר בכונן', () async {
+      addTalmud();
+      installTalmud('current');
+      File(
+        p.join(drive.root.path, 'api', 'Otzaria_otzaria-library.json'),
+      ).deleteSync();
+      var unreadable = 0;
+
+      await service().verifyAndUpdate(onSourceUnreadable: () => unreadable++);
+
+      expect(unreadable, isPositive);
+      expect(extractions, isEmpty);
+      expect(readFile(p.join(talmudDir(), '.version')), 'current');
+    });
+
+    test('פריט שחסר בכונן אינו מדווח ככשל קריאה', () async {
+      installTalmud('current');
+      addCatalog();
+      var unreadable = 0;
+
+      await service().verifyAndUpdate(onSourceUnreadable: () => unreadable++);
+
+      expect(unreadable, 0);
     });
 
     test('נמחק לגמרי: חוזר גם אם כבר נמסר', () async {
@@ -385,7 +440,7 @@ void main() {
       await service(extractionError: const FormatException('פגום'))
           .verifyAndUpdate();
 
-      expect(await deliveries().read(CompanionItem.talmud), isNull);
+      expect(await deliveries().read(CompanionItem.talmud), isEmpty);
     });
   });
 
@@ -433,11 +488,39 @@ void main() {
       await service().verifyAndUpdate();
 
       expect(readFile(biographiesPath()), 'newer');
+    });
+
+    test('ביוגרפיות מעודכנות וקישורי מחברים חדשים: רק הקישורים מותקנים', () async {
+      addBiographies();
+      File(biographiesPath()).writeAsStringSync('current');
+      File('${biographiesPath()}.version').writeAsStringSync('v1');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(biographiesPath()), 'current');
       expect(
         File(p.join(work.path, AuthorBiographyLinks.fileName)).existsSync(),
-        isFalse,
-        reason: 'קישורי המחברים נשארים כמו הביוגרפיות',
+        isTrue,
       );
+    });
+
+    test('קישורי מחברים זהים למותקנים: אינם נכתבים שוב', () async {
+      addBiographies();
+      final links = File(p.join(work.path, AuthorBiographyLinks.fileName))
+        ..writeAsStringSync(
+          jsonEncode({
+            'version': 1,
+            'authors': {'אבן עזרא': 'b1'},
+          }),
+        );
+      final before = links.statSync().modified;
+      File(biographiesPath()).writeAsStringSync('current');
+      File('${biographiesPath()}.version').writeAsStringSync('v1');
+
+      await service().verifyAndUpdate();
+
+      expect(links.statSync().modified, before);
+      expect(await deliveries().read(CompanionItem.authorLinks), hasLength(1));
     });
   });
 
@@ -445,19 +528,21 @@ void main() {
     const marker = CompanionMarker(tag: 'v10', digest: 'D');
 
     // (מותקן, נמסר) → מוצע
-    final table = <(String?, String?, bool)>[
-      ('D', null, false),
-      ('D', 'D', false),
-      ('D', 'other', false),
-      ('v10', null, false),
-      ('old', null, true),
-      ('newer', null, true),
-      ('old', 'D', false),
-      ('newer', 'D', false),
-      ('old', 'v10', false),
-      ('old', 'other', true),
-      (null, null, true),
-      (null, 'D', true),
+    final table = <(String?, List<String>, bool)>[
+      ('D', [], false),
+      ('D', ['D'], false),
+      ('D', ['other'], false),
+      ('v10', [], false),
+      ('old', [], true),
+      ('newer', [], true),
+      ('old', ['D'], false),
+      ('newer', ['D'], false),
+      ('old', ['v10'], false),
+      ('old', ['other'], true),
+      ('old', ['other', 'D'], false),
+      ('old', ['D', 'other'], false),
+      (null, [], true),
+      (null, ['D'], true),
     ];
 
     for (final (installed, delivered, offered) in table) {
@@ -483,16 +568,49 @@ void main() {
   });
 
   group('MirrorCompanionDeliveryStore', () {
-    test('כותב וקורא לפי פריט, ושומר את האחרים', () async {
+    test('צובר סימונים לפי פריט, ושומר את האחרים', () async {
       final store = deliveries();
-      expect(await store.read(CompanionItem.talmud), isNull);
+      expect(await store.read(CompanionItem.talmud), isEmpty);
 
       await store.record(CompanionItem.talmud, 'a');
       await store.record(CompanionItem.dictionary, 'b');
       await store.record(CompanionItem.talmud, 'c');
+      await store.record(CompanionItem.talmud, 'a');
 
-      expect(await store.read(CompanionItem.talmud), 'c');
-      expect(await store.read(CompanionItem.dictionary), 'b');
+      expect(await store.read(CompanionItem.talmud), ['a', 'c']);
+      expect(await store.read(CompanionItem.dictionary), ['b']);
+    });
+
+    test('שומר רק את הסימונים האחרונים', () async {
+      final store = deliveries();
+      const max = MirrorCompanionDeliveryStore.maxMarkersPerItem;
+
+      for (var i = 0; i < max + 5; i++) {
+        await store.record(CompanionItem.talmud, 'm$i');
+      }
+
+      final kept = await store.read(CompanionItem.talmud);
+      expect(kept, hasLength(max));
+      expect(kept.first, 'm5');
+      expect(kept.last, 'm${max + 4}');
+    });
+
+    test('קובץ בפורמט הישן (סימון בודד) נקרא ונשמר בכתיבה הבאה', () async {
+      File(
+        p.join(
+          work.path,
+          'data',
+          MirrorCompanionDeliveryStore.deliveredFileName,
+        ),
+      )
+        ..createSync(recursive: true)
+        ..writeAsStringSync(jsonEncode({'talmud': 'old', 'catalog': ''}));
+      final store = deliveries();
+
+      expect(await store.read(CompanionItem.talmud), ['old']);
+      expect(await store.read(CompanionItem.catalog), isEmpty);
+      await store.record(CompanionItem.talmud, 'new');
+      expect(await store.read(CompanionItem.talmud), ['old', 'new']);
     });
 
     test('קובץ פגום נקרא כריק ונדרס בכתיבה הבאה', () async {
@@ -506,9 +624,9 @@ void main() {
       file.writeAsStringSync('{not json');
       final store = deliveries();
 
-      expect(await store.read(CompanionItem.talmud), isNull);
+      expect(await store.read(CompanionItem.talmud), isEmpty);
       await store.record(CompanionItem.talmud, 'a');
-      expect(await store.read(CompanionItem.talmud), 'a');
+      expect(await store.read(CompanionItem.talmud), ['a']);
     });
   });
 }

@@ -35,15 +35,26 @@ typedef TalmudRelease = ({
 
 enum CompanionAssetPhase { checking, downloading, extracting, applying }
 
-enum CompanionItem { talmud, catalog, dictionary, biographies }
+enum CompanionItem { talmud, catalog, dictionary, biographies, authorLinks }
 
 /// מכריע לכל פריט אם [CompanionAssetsService] רשאי לגעת בו. בלי שער — כל
 /// פריט עובר את בדיקת הגרסה של המוריד שלו.
 abstract interface class CompanionItemGate {
+  /// זורק [CompanionSourceUnreadable] כשהמקור עצמו אינו נקרא.
   Future<bool> offers(CompanionItem item);
 
-  /// נקרא אחרי שפריט שהוצע רץ, גם כשלא הצליח.
+  /// נקרא רק אחרי שפריט שהוצע רץ עד סופו; כשל או ביטול אינם נרשמים.
   Future<void> settle(CompanionItem item);
+}
+
+/// המקור (למשל הכונן) לא נקרא — להבדיל מפריט שאינו בו.
+class CompanionSourceUnreadable implements Exception {
+  const CompanionSourceUnreadable(this.cause);
+
+  final Object cause;
+
+  @override
+  String toString() => 'CompanionSourceUnreadable: $cause';
 }
 
 typedef CompanionTarExtractor =
@@ -146,19 +157,23 @@ class CompanionAssetsService {
        _talmudReleaseApiUrl = talmudReleaseApiUrl ?? talmudReleaseApi;
 
   /// מריץ אימות ועדכון של הפריטים הנלווים, לפי הסדר: תלמוד, קטלוג, מילון,
-  /// ביוגרפיות. מחזיר האם תוכן הספרייה השתנה (תלמוד/קטלוג הותקנו או עודכנו)
-  /// — אז נדרש ריענון ספרייה; עדכון מילון וביוגרפיות אינו משנה את הספרייה.
+  /// ביוגרפיות, קישורי מחברים. מחזיר האם תוכן הספרייה השתנה (תלמוד/קטלוג
+  /// הותקנו או עודכנו) — אז נדרש ריענון ספרייה; עדכון מילון וביוגרפיות אינו
+  /// משנה את הספרייה. [onSourceUnreadable] נקרא כשהשער לא הצליח לקרוא את המקור.
   Future<bool> verifyAndUpdate({
     CompanionAssetStatusCallback? onStatus,
     void Function(int received, int? total)? onDownloadProgress,
     bool Function()? isCancelled,
     String? libraryReleaseTag,
+    void Function()? onSourceUnreadable,
   }) async {
     bool cancelled() => isCancelled?.call() ?? false;
     var libraryChanged = false;
+    Future<T?> gated<T>(CompanionItem item, Future<T> Function() body) =>
+        _gated(item, body, onSourceUnreadable);
 
     try {
-      final installed = await _gated(
+      final installed = await gated(
         CompanionItem.talmud,
         () => _ensureTalmud(onStatus, onDownloadProgress, cancelled),
       );
@@ -176,7 +191,7 @@ class CompanionAssetsService {
     if (cancelled()) return libraryChanged;
 
     try {
-      final updated = await _gated(
+      final updated = await gated(
         CompanionItem.catalog,
         () => _ensureCatalog(onStatus, onDownloadProgress, cancelled),
       );
@@ -187,7 +202,7 @@ class CompanionAssetsService {
     if (cancelled()) return libraryChanged;
 
     try {
-      await _gated(
+      await gated(
         CompanionItem.dictionary,
         () => _ensureDictionary(onStatus, onDownloadProgress, cancelled),
       );
@@ -197,12 +212,22 @@ class CompanionAssetsService {
     if (cancelled()) return libraryChanged;
 
     try {
-      await _gated(
+      await gated(
         CompanionItem.biographies,
         () => _ensureBiographies(onStatus, cancelled),
       );
     } catch (e) {
       debugPrint('[CompanionAssets] biographies update failed: $e');
+    }
+    if (cancelled()) return libraryChanged;
+
+    try {
+      await gated(
+        CompanionItem.authorLinks,
+        () => _ensureAuthorLinks(onStatus, cancelled),
+      );
+    } catch (e) {
+      debugPrint('[CompanionAssets] author links update failed: $e');
     }
 
     // וקטורי החיפוש הסמנטי (~1.6GB) יורדים ברקע, מחוץ למד ההתקדמות של העדכון.
@@ -214,11 +239,25 @@ class CompanionAssetsService {
     return libraryChanged;
   }
 
-  /// מריץ את [body] רק כשהשער מציע את [item], ומדווח לו אחרי הריצה.
-  Future<T?> _gated<T>(CompanionItem item, Future<T> Function() body) async {
+  /// מריץ את [body] רק כשהשער מציע את [item], ומדווח לו אחרי ריצה שהסתיימה.
+  Future<T?> _gated<T>(
+    CompanionItem item,
+    Future<T> Function() body,
+    void Function()? onSourceUnreadable,
+  ) async {
     final gate = _itemGate;
     if (gate == null) return body();
-    if (!await gate.offers(item)) return null;
+    try {
+      if (!await gate.offers(item)) return null;
+    } on CompanionSourceUnreadable catch (e, stackTrace) {
+      ErrorLogFile.appendInBackground(
+        title: 'Companion source unreadable ($item)',
+        error: e,
+        stackTrace: stackTrace,
+      );
+      onSourceUnreadable?.call();
+      return null;
+    }
     final result = await body();
     await gate.settle(item);
     return result;
@@ -275,18 +314,30 @@ class CompanionAssetsService {
         CompanionAssetPhase.downloading,
       );
 
-      await Future.wait<void>([
-        biographies
-            .ensureLatest(
-              checkCancelled: checkCancelled,
-              onWaitingForWifi: onWaitingForWifi,
-            )
-            .then<void>((_) {}),
-        biographies.refreshAuthorLinks(
-          checkCancelled: checkCancelled,
-          onWaitingForWifi: onWaitingForWifi,
+      await biographies.ensureLatest(
+        checkCancelled: checkCancelled,
+        onWaitingForWifi: onWaitingForWifi,
+      );
+    } finally {
+      biographies.dispose();
+    }
+  }
+
+  Future<void> _ensureAuthorLinks(
+    CompanionAssetStatusCallback? onStatus,
+    bool Function() cancelled,
+  ) async {
+    final biographies = _biographiesFactory();
+    try {
+      await biographies.refreshAuthorLinks(
+        checkCancelled: () {
+          if (cancelled()) throw const PatchDownloadCancelled();
+        },
+        onWaitingForWifi: () => onStatus?.call(
+          CommonMessages.waitingForWifi,
+          CompanionAssetPhase.downloading,
         ),
-      ]);
+      );
     } finally {
       biographies.dispose();
     }
