@@ -146,7 +146,7 @@ void main() {
     expect(quickCheckRuns, 2);
   });
 
-  test('סימון "לא מאומת" נשאר, אינו נסרק, ונרשם פעם אחת בלבד', () async {
+  test('סימון "לא מאומת" נשאר, אינו נסרק, ואינו נרשם כשגיאה', () async {
     final marker = File('$dbPath.unverified')
       ..writeAsStringSync(jsonEncode({'version': 3}));
 
@@ -157,8 +157,25 @@ void main() {
     expect(marker.readAsStringSync(), jsonEncode({'version': 3}));
     expect(quickCheckRuns, 0);
     expect(File(dbPath).readAsStringSync(), 'fake-db');
-    expect(prefs[StartupRecoveryCheck.unverifiedPrefKey], 'v3');
-    expect(loggedTitles, ['Library update left content unverified']);
+    expect(prefs, isEmpty);
+    expect(loggedTitles, isEmpty);
+  });
+
+  test('העדפות שזורקות אינן מפילות את הבדיקה ואינן נוגעות בסימונים', () async {
+    writeMarker();
+    File('$dbPath.unverified').writeAsStringSync(jsonEncode({'version': 3}));
+    final check = StartupRecoveryCheck(
+      runQuickCheck: (path) async => true,
+      readPref: (key) => throw StateError('prefs unavailable'),
+      writePref: (key, value) async => throw StateError('prefs unavailable'),
+      logError: (title, message) => loggedTitles.add(title),
+    );
+
+    await check.run(dbPath);
+    await check.verifyPending();
+
+    expect(File('$dbPath.unverified').existsSync(), isTrue);
+    expect(File(dbPath).readAsStringSync(), 'fake-db');
   });
 
   test('סימון "לא מאומת" לצד סימון applying: רק האחרון מנוקה', () async {

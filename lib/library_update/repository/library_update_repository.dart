@@ -209,10 +209,14 @@ class PartiallyAppliedLibraryDeltaException implements Exception {
   final LibraryDeltaApplyResult appliedResult;
   final Object? refreshError;
 
+  /// הצעדים שהוחלו לא אומתו ב-hash: האימות היחיד של השרשרת היה בצעד האחרון.
+  final bool appliedStepsUnverified;
+
   const PartiallyAppliedLibraryDeltaException({
     required this.cause,
     required this.appliedResult,
     this.refreshError,
+    this.appliedStepsUnverified = false,
   });
 
   @override
@@ -610,7 +614,10 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     final label = 'step ${i + 1}/${run.steps.length}';
     final overlapped = pipeline == LibraryUpdatePipeline.overlapped;
     final verification = run.verificationFor(i);
-    run.lastVerifyDone = 0;
+    // צעד שאינו מאמת לא מדווח בתים, ואסור שישאיר את הספירה של קודמו.
+    if (run.verification == LibraryChainVerification.onceOnLastStep) {
+      run.lastVerifyDone = 0;
+    }
     // ביטול בדיוק אחרי החילוץ ולפני ההחלה — עוצרים לפני שנוגעים ב-DB.
     _throwIfCancelled(run.isCancelled);
     report(LibraryUpdatePhase.applying);
@@ -667,7 +674,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
           run.lastVerifyDone = done;
           report(
             LibraryUpdatePhase.applying,
-            stage: currentStage,
+            stage: currentStage ?? 'verifyToHash',
             applyProgress: _fraction(done, total),
           );
         },
@@ -756,6 +763,8 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         cause: error,
         appliedResult: run.result,
         refreshError: refreshError,
+        appliedStepsUnverified:
+            run.verification == LibraryChainVerification.onceOnLastStep,
       ),
       stackTrace,
     );
@@ -1488,7 +1497,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
             _throwIfCancelled(isCancelled);
             _deleteDbWithSidecarsQuietly(dbPath);
             File(newDbPath).renameSync(dbPath);
-            // המסד החדש אומת במלואו; סימון "לא מאומת" משרשרת ישנה כבר מיותר.
+            // ה-DB המלא אומת (quick_check וארכיון מאומת); הסימון כבר מיותר.
             unverifiedMarker.clearUnverified(dbPath);
             _deleteQuietly('$newDbPath-wal');
             _deleteQuietly('$newDbPath-shm');
@@ -1602,6 +1611,8 @@ class LibraryUpdateRepository implements LibraryUpdateService {
       Object? failure;
       LibraryUpdateDatabaseBusyException? busyFailure;
       var applyStarted = false;
+      var markerWritten = false;
+      var markerExistedBefore = false;
       final applyTimer = Stopwatch()..start();
       try {
         // PatchApplier פותח transaction רגיל, שתופס נעילת כתיבה רק בכתיבה
@@ -1629,9 +1640,12 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         // נכתב לפני ההחלה, כדי לכסות גם קריסה אחרי ה-COMMIT; כשל בכתיבה עוצר
         // את הצעד לפני שה-DB משתנה.
         if (verification.leavesUnverified) {
+          final markerPath = unverifiedMarker.unverifiedMarkerPathFor(dbPath);
+          markerExistedBefore = await File(markerPath).exists();
+          markerWritten = true;
           await timings.measure(
             '$label mark unverified',
-            () async => unverifiedMarker.markUnverified(dbPath, step.toVersion),
+            () => _markUnverified(markerPath, step.toVersion),
           );
         }
         final booksTouched = await timings.measure(
@@ -1652,7 +1666,11 @@ class LibraryUpdateRepository implements LibraryUpdateService {
           ),
         );
         DbReadWorker.clearBookCacheIfRunning();
-        if (verification.toHash) unverifiedMarker.clearUnverified(dbPath);
+        if (verification.clearsUnverified) {
+          await _deleteQuietlyAsync(
+            unverifiedMarker.unverifiedMarkerPathFor(dbPath),
+          );
+        }
         recovery.finishSuccess(dbPath);
         return booksTouched;
       } catch (error, stackTrace) {
@@ -1660,6 +1678,9 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         report.applyElapsedMs = applyTimer.elapsedMilliseconds;
         if (applyStarted) {
           report.rollbackResult = await _rollbackQuietly(dbPath);
+        }
+        if (markerWritten && !markerExistedBefore) {
+          await _clearMarkerIfNotAdvanced(dbPath, step.fromVersion);
         }
         if (error is sqlite3.SqliteException && error.resultCode == 8) {
           throw LibraryUpdateReadOnlyException(p.dirname(dbPath));
@@ -1787,6 +1808,26 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         }
       }
       await Future<void>.delayed(policy.writeLockRetryDelay);
+    }
+  }
+
+  /// בפורמט של `markUnverified` במנוע, אך אסינכרוני: flush סינכרוני על דיסק
+  /// איטי חוסם את ה-UI בזמן שה-patch הבא מחולץ.
+  Future<void> _markUnverified(String markerPath, int version) {
+    final marker = File(markerPath);
+    return marker.writeAsString(jsonEncode({'version': version}), flush: true);
+  }
+
+  /// צעד שנכשל כשה-DB נשאר בגרסת ההתחלה לא השאיר תוכן לא מאומת. ההכרעה לפי
+  /// הגרסה בלבד, ולא לפי סוג הכשל.
+  Future<void> _clearMarkerIfNotAdvanced(String dbPath, int fromVersion) async {
+    try {
+      final local = await _readLocalVersion(versionReader, dbPath);
+      if (local.dbVersion != fromVersion) return;
+      final marker = unverifiedMarker.unverifiedMarkerPathFor(dbPath);
+      await _deleteQuietlyAsync(marker);
+    } catch (_) {
+      // לא ברור מה מצב ה-DB: הסימון נשאר, והריצה הבאה תאמת.
     }
   }
 

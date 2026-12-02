@@ -81,8 +81,10 @@ void main() {
         single.first.fromTableContentHashes,
       );
       expect(
-        chainVerifyManifest(single, changedEarlier: {'c'})!
-            .fromTableContentHashes!['c'],
+        chainVerifyManifest(
+          single,
+          changedEarlier: {'c'},
+        )!.fromTableContentHashes!['c'],
         changed,
       );
     });
@@ -141,7 +143,9 @@ void main() {
         expect(plain.toHash, isTrue);
         expect(plain.partial, isTrue);
         expect(plain.leavesUnverified, isFalse);
+        expect(plain.clearsUnverified, isFalse);
         expect(marked.fromHash, i == 0);
+        expect(marked.clearsUnverified, i == 0);
       }
     });
 
@@ -159,6 +163,7 @@ void main() {
       expect(first.toHash, isFalse);
       expect(first.partial, isFalse);
       expect(first.leavesUnverified, isTrue);
+      expect(first.clearsUnverified, isFalse);
     });
 
     test('onceOnLastStep: הצעד האחרון מאמת חלקית מול מניפסט השרשרת', () {
@@ -171,6 +176,7 @@ void main() {
       );
 
       expect(last.toHash, isTrue);
+      expect(last.clearsUnverified, isTrue);
       expect(last.partial, isTrue);
       expect(last.fromHash, isFalse);
       expect(last.manifest.fromTableContentHashes!['b'], changed);
@@ -203,6 +209,101 @@ void main() {
         LibraryUpdatePipeline.overlapped.chainVerification,
         LibraryChainVerification.onceOnLastStep,
       );
+    });
+  });
+
+  group('chainVerifyManifest: מקרים מבדיקות הלאנצ\'ר', () {
+    DeltaManifest step(
+      Map<String, String> from,
+      Map<String, String> to, {
+      String? fromHash,
+      String? toHash,
+    }) => _manifest(
+      1,
+      fromHash: fromHash ?? '$from',
+      toHash: toHash ?? '$to',
+      fromTables: from,
+      toTables: to,
+    );
+
+    test('טבלה שנוספה בצעד מוקדם ולא שונתה אחריו מסומנת כשונה', () {
+      final merged = chainVerifyManifest([
+        step({'a': '1'}, {'a': '1', 'n': '5'}),
+        step({'a': '1', 'n': '5'}, {'a': '1', 'n': '5'}),
+      ])!;
+
+      expect(merged.fromTableContentHashes!['n'], changed);
+      expect(merged.fromTableContentHashes!['a'], '1');
+    });
+
+    test('טבלה שנמחקה בצעד מוקדם אינה מופיעה ואינה מפילה את המיזוג', () {
+      final merged = chainVerifyManifest([
+        step({'a': '1', 'd': '9'}, {'a': '2'}),
+        step({'a': '2'}, {'a': '2'}),
+      ])!;
+
+      expect(merged.fromTableContentHashes!.keys, ['a']);
+      expect(merged.fromTableContentHashes!['a'], changed);
+    });
+
+    test('טבלה שנמחקה ונוספה מחדש בשרשרת נשארת מחוץ למפת from', () {
+      final merged = chainVerifyManifest([
+        step({'a': '1', 't': '3'}, {'a': '1'}),
+        step({'a': '1'}, {'a': '1', 't': '4'}),
+      ])!;
+
+      expect(merged.fromTableContentHashes!.containsKey('t'), isFalse);
+      expect(merged.toTableContentHashes!['t'], '4');
+    });
+
+    test('טבלה שלא השתנתה בשום צעד נשארת לא מסומנת', () {
+      final merged = chainVerifyManifest([
+        step({'a': '1', 'u': '7'}, {'a': '2', 'u': '7'}),
+        step({'a': '2', 'u': '7'}, {'a': '2', 'u': '7'}),
+      ])!;
+
+      expect(merged.fromTableContentHashes!['u'], '7');
+    });
+
+    test('release שפורסם מחדש באותה גרסה שובר את השרשרת: אימות מלא', () {
+      expect(
+        chainVerifyManifest([
+          step({'a': '1', 't': 'W'}, {'a': '1', 't': 'X'}),
+          step({'a': '1', 't': 'Y'}, {'a': '1', 't': 'Y'}),
+        ]),
+        isNull,
+      );
+    });
+
+    test('hash של טבלה שאינו רציף בין צעדים מסומן גם כשאף צעד לא שינה', () {
+      final merged = chainVerifyManifest([
+        step({'a': '1', 't': 'X'}, {'a': '2', 't': 'X'}, toHash: 'h'),
+        step({'a': '2', 't': 'Y'}, {'a': '2', 't': 'Y'}, fromHash: 'h'),
+      ])!;
+
+      expect(merged.fromTableContentHashes!['t'], changed);
+    });
+
+    test('טבלה שחסרה במפה של צעד מוקדם מסומנת', () {
+      final merged = chainVerifyManifest([
+        step({'a': '1'}, {'a': '1'}, toHash: 'h'),
+        step({'a': '1', 'k': '3'}, {'a': '1', 'k': '3'}, fromHash: 'h'),
+      ])!;
+
+      expect(merged.fromTableContentHashes!['k'], changed);
+    });
+
+    test('טבלה שצעד מוקדם שינה בה שורות מסומנת גם כשהמפות זהות', () {
+      final merged = chainVerifyManifest(
+        [
+          step({'a': '1', 'r': '5'}, {'a': '1', 'r': '5'}),
+          step({'a': '1', 'r': '5'}, {'a': '1', 'r': '5'}),
+        ],
+        changedEarlier: {'r'},
+      )!;
+
+      expect(merged.fromTableContentHashes!['r'], changed);
+      expect(merged.fromTableContentHashes!['a'], '1');
     });
   });
 }

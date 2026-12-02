@@ -16,7 +16,6 @@ import 'package:seforim_library_updater/seforim_library_updater.dart';
 /// בלי הזיכרון הזה כל עלייה משלמת סריקה מלאה מחדש (issue #989).
 class StartupRecoveryCheck {
   static const String prefKey = 'library-update-marker-check-result';
-  static const String unverifiedPrefKey = 'library-update-unverified-logged';
 
   final LibraryDbRecoveryService recovery;
 
@@ -64,23 +63,19 @@ class StartupRecoveryCheck {
     } catch (e) {
       debugPrint('library update recovery failed: $e');
     }
-    await _logUnverifiedContent(dbPath);
+    await _noteUnverifiedContent(dbPath);
   }
 
   /// שרשרת עדכון מהכונן שנקטעה משאירה תוכן שלא אומת ב-hash. הקריאה נשארת
-  /// מותרת, והעדכון הבא מאמת את מצב ההתחלה; כאן רק רושמים, פעם לסימון.
-  Future<void> _logUnverifiedContent(String dbPath) async {
+  /// מותרת, והעדכון הבא מאמת את מצב ההתחלה; מצב תקין אינו נרשם כשגיאה.
+  Future<void> _noteUnverifiedContent(String dbPath) async {
     try {
       final path = unverifiedMarker.unverifiedMarkerPathFor(dbPath);
       if (!await File(path).exists()) return;
       final version = unverifiedMarker.unverifiedVersion(dbPath);
-      final stamp = 'v${version ?? '?'}';
-      if (readPref(unverifiedPrefKey) == stamp) return;
-      await writePref(unverifiedPrefKey, stamp);
-      logError(
-        'Library update left content unverified',
-        'שרשרת עדכון נקטעה לפני שהתוכן אומת ב-hash (גרסה $stamp). הקריאה '
-            'נשארת מותרת, והעדכון הבא יאמת את הספרייה לפני שיחיל צעדים.',
+      debugPrint(
+        'library update: content unverified (marker v${version ?? '?'}); '
+        'the next update verifies the library first',
       );
     } catch (e) {
       debugPrint('library update unverified marker check failed: $e');

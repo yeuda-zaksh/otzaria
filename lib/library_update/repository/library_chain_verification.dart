@@ -18,6 +18,7 @@ class StepVerification {
     required this.fromHash,
     required this.toHash,
     required this.partial,
+    required this.clearsUnverified,
   });
 
   /// המניפסט שמועבר ל-applier; בצעד המאמת של שרשרת הוא מניפסט השרשרת.
@@ -31,6 +32,9 @@ class StepVerification {
 
   /// `enablePartialTableVerification`: אימות הטבלאות שהשתנו בלבד.
   final bool partial;
+
+  /// אחרי הצעד אין עוד תוכן לא מאומת, ולכן מוחקים את סימון ה-unverified.
+  final bool clearsUnverified;
 
   /// תוצאת הצעד נשארת ב-DB בלי שאומתה.
   bool get leavesUnverified => !toHash;
@@ -57,6 +61,7 @@ StepVerification stepVerification({
         fromHash: fromHash,
         toHash: true,
         partial: true,
+        clearsUnverified: fromHash,
       );
     case LibraryChainVerification.onceOnLastStep:
       if (index != chain.length - 1) {
@@ -65,23 +70,24 @@ StepVerification stepVerification({
           fromHash: fromHash,
           toHash: false,
           partial: false,
+          clearsUnverified: false,
         );
       }
-      final chainManifest = chainVerifyManifest(
-        chain,
-        changedEarlier: changedEarlier,
-      );
+      final merged = chainVerifyManifest(chain, changedEarlier: changedEarlier);
       return StepVerification(
-        manifest: chainManifest ?? manifest,
+        manifest: merged ?? manifest,
         fromHash: fromHash,
         toHash: true,
-        partial: chainManifest != null,
+        partial: merged != null,
+        clearsUnverified: true,
       );
   }
 }
 
 /// המניפסט האחרון, כשכל טבלה שאינה זהה בכל מפות השרשרת, או שצעד מוקדם שינה
 /// בה שורות ([changedEarlier]), מסומנת כשונה. `null` — אימות של כל המסד.
+/// זהה ל-chainVerifyManifest בלאנצ'ר (Otzaria_Offline_update,
+/// library_update_applier.dart).
 DeltaManifest? chainVerifyManifest(
   List<DeltaManifest> steps, {
   Set<String> changedEarlier = const {},
