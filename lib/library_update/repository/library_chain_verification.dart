@@ -1,0 +1,128 @@
+import 'package:seforim_library_updater/seforim_library_updater.dart'
+    show DeltaManifest;
+
+/// מתי נבדק ה-hash הלוגי של ה-DB לאורך שרשרת צעדים.
+enum LibraryChainVerification {
+  /// כל צעד מאמת את תוצאתו, והטבלאות שדולגו נבדקות במעבר נפרד בסוף.
+  everyStep,
+
+  /// רק הצעד האחרון מאמת, מול הטבלאות ששינתה השרשרת. צעד שאינו מאומת נרשם
+  /// קודם ב-`<db>.unverified`, כדי ששרשרת שנקטעה תאומת בריצה הבאה.
+  onceOnLastStep,
+}
+
+/// מה `PatchApplier` מאמת בצעד אחד.
+class StepVerification {
+  const StepVerification({
+    required this.manifest,
+    required this.fromHash,
+    required this.toHash,
+    required this.partial,
+  });
+
+  /// המניפסט שמועבר ל-applier; בצעד המאמת של שרשרת הוא מניפסט השרשרת.
+  final DeltaManifest manifest;
+
+  /// אימות ה-DB המקומי מול `fromContentHash` לפני ההחלה.
+  final bool fromHash;
+
+  /// אימות התוצאה מול `toContentHash` לפני ה-commit.
+  final bool toHash;
+
+  /// `enablePartialTableVerification`: אימות הטבלאות שהשתנו בלבד.
+  final bool partial;
+
+  /// תוצאת הצעד נשארת ב-DB בלי שאומתה.
+  bool get leavesUnverified => !toHash;
+}
+
+/// קובע מה צעד [index] של [chain] מאמת.
+///
+/// [startsUnverified]: ה-DB שהריצה התחילה ממנו סומן כלא-מאומת, ולכן הצעד
+/// הראשון מאמת גם את מצב ההתחלה. [changedEarlier]: הטבלאות שצעדים קודמים
+/// בריצה שינו בפועל.
+StepVerification stepVerification({
+  required LibraryChainVerification mode,
+  required List<DeltaManifest> chain,
+  required int index,
+  required bool startsUnverified,
+  Set<String> changedEarlier = const {},
+}) {
+  final manifest = chain[index];
+  final fromHash = index == 0 && startsUnverified;
+  switch (mode) {
+    case LibraryChainVerification.everyStep:
+      return StepVerification(
+        manifest: manifest,
+        fromHash: fromHash,
+        toHash: true,
+        partial: true,
+      );
+    case LibraryChainVerification.onceOnLastStep:
+      if (index != chain.length - 1) {
+        return StepVerification(
+          manifest: manifest,
+          fromHash: fromHash,
+          toHash: false,
+          partial: false,
+        );
+      }
+      final chainManifest = chainVerifyManifest(
+        chain,
+        changedEarlier: changedEarlier,
+      );
+      return StepVerification(
+        manifest: chainManifest ?? manifest,
+        fromHash: fromHash,
+        toHash: true,
+        partial: chainManifest != null,
+      );
+  }
+}
+
+/// המניפסט האחרון, כשכל טבלה שאינה זהה בכל מפות השרשרת, או שצעד מוקדם שינה
+/// בה שורות ([changedEarlier]), מסומנת כשונה. `null` — אימות של כל המסד.
+DeltaManifest? chainVerifyManifest(
+  List<DeltaManifest> steps, {
+  Set<String> changedEarlier = const {},
+}) {
+  if (steps.isEmpty) return null;
+  final last = steps.last;
+  final lastFrom = last.fromTableContentHashes;
+  if (lastFrom == null || last.toTableContentHashes == null) return null;
+  final earlier = steps.take(steps.length - 1).toList();
+  for (var k = 0; k < earlier.length; k++) {
+    final m = earlier[k];
+    if (m.fromTableContentHashes == null || m.toTableContentHashes == null) {
+      return null;
+    }
+    // פרסום חוזר של אותה גרסה שובר את השרשרת לפי ה-hash.
+    if (m.toContentHash != steps[k + 1].fromContentHash) return null;
+  }
+  final from = {...lastFrom};
+  for (final t in lastFrom.keys) {
+    final same =
+        !changedEarlier.contains(t) &&
+        earlier.every(
+          (m) =>
+              m.fromTableContentHashes![t] == lastFrom[t] &&
+              m.toTableContentHashes![t] == lastFrom[t],
+        );
+    if (!same) from[t] = 'changed-earlier-in-chain';
+  }
+  return DeltaManifest(
+    fromVersion: last.fromVersion,
+    toVersion: last.toVersion,
+    fromSchemaVersion: last.fromSchemaVersion,
+    toSchemaVersion: last.toSchemaVersion,
+    patchFormatVersion: last.patchFormatVersion,
+    fromContentHash: last.fromContentHash,
+    toContentHash: last.toContentHash,
+    fromTableContentHashes: from,
+    toTableContentHashes: last.toTableContentHashes,
+    patchFiles: last.patchFiles,
+    fullRebase: last.fullRebase,
+    booksTouched: last.booksTouched,
+    catalogBlobName: last.catalogBlobName,
+  );
+}

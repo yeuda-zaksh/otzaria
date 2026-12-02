@@ -16,8 +16,12 @@ import 'package:seforim_library_updater/seforim_library_updater.dart';
 /// בלי הזיכרון הזה כל עלייה משלמת סריקה מלאה מחדש (issue #989).
 class StartupRecoveryCheck {
   static const String prefKey = 'library-update-marker-check-result';
+  static const String unverifiedPrefKey = 'library-update-unverified-logged';
 
   final LibraryDbRecoveryService recovery;
+
+  /// קורא בלבד: סימון `<db>.unverified` שייך לעדכון הבא, שמאמת את מצב ההתחלה.
+  final OfflineLibraryDbRecoveryService unverifiedMarker;
   final Future<bool> Function(String dbPath) runQuickCheck;
   final String? Function(String key) readPref;
   final Future<void> Function(String key, String value) writePref;
@@ -25,6 +29,7 @@ class StartupRecoveryCheck {
 
   StartupRecoveryCheck({
     this.recovery = const LibraryDbRecoveryService(),
+    this.unverifiedMarker = const OfflineLibraryDbRecoveryService(),
     Future<bool> Function(String dbPath)? runQuickCheck,
     required this.readPref,
     required this.writePref,
@@ -58,6 +63,27 @@ class StartupRecoveryCheck {
       }
     } catch (e) {
       debugPrint('library update recovery failed: $e');
+    }
+    await _logUnverifiedContent(dbPath);
+  }
+
+  /// שרשרת עדכון מהכונן שנקטעה משאירה תוכן שלא אומת ב-hash. הקריאה נשארת
+  /// מותרת, והעדכון הבא מאמת את מצב ההתחלה; כאן רק רושמים, פעם לסימון.
+  Future<void> _logUnverifiedContent(String dbPath) async {
+    try {
+      final path = unverifiedMarker.unverifiedMarkerPathFor(dbPath);
+      if (!await File(path).exists()) return;
+      final version = unverifiedMarker.unverifiedVersion(dbPath);
+      final stamp = 'v${version ?? '?'}';
+      if (readPref(unverifiedPrefKey) == stamp) return;
+      await writePref(unverifiedPrefKey, stamp);
+      logError(
+        'Library update left content unverified',
+        'שרשרת עדכון נקטעה לפני שהתוכן אומת ב-hash (גרסה $stamp). הקריאה '
+            'נשארת מותרת, והעדכון הבא יאמת את הספרייה לפני שיחיל צעדים.',
+      );
+    } catch (e) {
+      debugPrint('library update unverified marker check failed: $e');
     }
   }
 

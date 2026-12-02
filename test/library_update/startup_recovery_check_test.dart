@@ -146,6 +146,32 @@ void main() {
     expect(quickCheckRuns, 2);
   });
 
+  test('סימון "לא מאומת" נשאר, אינו נסרק, ונרשם פעם אחת בלבד', () async {
+    final marker = File('$dbPath.unverified')
+      ..writeAsStringSync(jsonEncode({'version': 3}));
+
+    await runAndVerify(buildCheck(quickCheckResult: true));
+    await runAndVerify(buildCheck(quickCheckResult: true));
+
+    expect(marker.existsSync(), isTrue);
+    expect(marker.readAsStringSync(), jsonEncode({'version': 3}));
+    expect(quickCheckRuns, 0);
+    expect(File(dbPath).readAsStringSync(), 'fake-db');
+    expect(prefs[StartupRecoveryCheck.unverifiedPrefKey], 'v3');
+    expect(loggedTitles, ['Library update left content unverified']);
+  });
+
+  test('סימון "לא מאומת" לצד סימון applying: רק האחרון מנוקה', () async {
+    writeMarker();
+    File('$dbPath.unverified').writeAsStringSync(jsonEncode({'version': 3}));
+
+    await runAndVerify(buildCheck(quickCheckResult: true));
+
+    expect(quickCheckRuns, 1);
+    expect(File('$dbPath.applying').existsSync(), isFalse);
+    expect(File('$dbPath.unverified').existsSync(), isTrue);
+  });
+
   test('סימון + גיבוי → שחזור מהגיבוי בלי quick_check', () async {
     writeMarker();
     File('$dbPath.backup').writeAsStringSync('fake-db');
