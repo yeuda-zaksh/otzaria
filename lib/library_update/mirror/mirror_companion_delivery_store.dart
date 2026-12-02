@@ -40,7 +40,7 @@ class MirrorCompanionDeliveryStore {
     await tmp.rename(target.path);
   }
 
-  /// הפורמט הישן שמר סימון בודד כמחרוזת.
+  /// קובץ ישן עם סימון בודד כמחרוזת נקרא כרשימה של איבר אחד.
   Future<Map<String, List<String>>> _readAll() async {
     try {
       final decoded = jsonDecode(await (await _file()).readAsString());

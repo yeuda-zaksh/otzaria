@@ -808,7 +808,9 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
       final changed = await service.verifyAndUpdate(
         libraryReleaseTag: libraryTag,
         isCancelled: () => _isStale(opId),
-        onSourceUnreadable: () => _companionsUnreadable = true,
+        onSourceUnreadable: () {
+          if (!_isStale(opId)) _companionsUnreadable = true;
+        },
         onStatus: (message, phase) {
           if (_isStale(opId)) return;
           emit(
