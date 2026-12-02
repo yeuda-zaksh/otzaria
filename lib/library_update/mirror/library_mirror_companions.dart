@@ -50,8 +50,8 @@ class MirrorCompanionProbe {
 class MirrorCompanionGate implements CompanionItemGate {
   MirrorCompanionGate({
     required this.deliveries,
-    required Map<CompanionItem, MirrorCompanionProbe> probes,
-  }) : _probes = probes;
+    required this._probes,
+  });
 
   final MirrorCompanionDeliveryStore deliveries;
   final Map<CompanionItem, MirrorCompanionProbe> _probes;

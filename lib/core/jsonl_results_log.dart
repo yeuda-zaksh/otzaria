@@ -27,7 +27,8 @@ class JsonlResultsLog {
   }
 
   Future<void> _write(String line) async {
-    final file = File(p.join(await resolveDataRoot(), fileName));
+    final root = await resolveDataRoot();
+    final file = File(p.join(root, fileName));
     await file.parent.create(recursive: true);
     await file.writeAsString('$line\n', mode: FileMode.append, flush: true);
 

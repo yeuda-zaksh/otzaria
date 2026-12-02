@@ -109,9 +109,8 @@ class CompanionAssetsService {
     VoidCallback? invalidateLibraryCaches,
     String? talmudReleaseApiUrl,
     this._scheduleSemanticVectorsUpdate,
-    CompanionItemGate? itemGate,
-  }) : _itemGate = itemGate,
-       _clientFactory = clientFactory ?? http.Client.new,
+    this._itemGate,
+  }) : _clientFactory = clientFactory ?? http.Client.new,
        _catalogRepository =
            catalogRepository ?? (() => ExternalCatalogRepository.instance),
        _dictionaryFactory =
