@@ -15,6 +15,7 @@ DeltaManifest _manifest(
   'toVersion': from + 1,
   'fromSchemaVersion': 4,
   'toSchemaVersion': 4,
+  'patchFormatVersion': 4,
   'fromContentHash': fromHash,
   'toContentHash': toHash,
   'fromTableContentHashes': ?fromTables,
