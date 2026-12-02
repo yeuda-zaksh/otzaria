@@ -247,6 +247,12 @@ abstract class LibraryMessages {
   static String fullLibraryDownloadRequired(String reason, String size) =>
       '$reason — נדרשת הורדה מלאה ($size)';
 
+  /// כשל באימות הצעד האחרון אחרי שצעדים קודמים הוחלו בלי אימות.
+  static String fullLibraryDownloadRequiredUnverified(
+    String reason,
+    String size,
+  ) => '${fullLibraryDownloadRequired(reason, size)}. הספרייה הנוכחית לא אומתה';
+
   /// בחירת מסלול כשהחלת הדלתא צפויה להימשך זמן רב (issue #1211).
   static String heavyDeltaRouteChoice({
     required String reason,

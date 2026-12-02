@@ -24,6 +24,7 @@ import 'package:otzaria/empty_library/services/library_space_estimate.dart'
 import 'package:seforim_library_updater/seforim_library_updater.dart'
     hide StreamingPatchDownloader;
 
+import 'library_chain_verification.dart';
 import 'library_update_pipeline.dart';
 import 'library_update_plans.dart';
 import '../services/library_access_gate.dart';
@@ -208,10 +209,14 @@ class PartiallyAppliedLibraryDeltaException implements Exception {
   final LibraryDeltaApplyResult appliedResult;
   final Object? refreshError;
 
+  /// הצעדים שהוחלו לא אומתו ב-hash: האימות היחיד של השרשרת היה בצעד האחרון.
+  final bool appliedStepsUnverified;
+
   const PartiallyAppliedLibraryDeltaException({
     required this.cause,
     required this.appliedResult,
     this.refreshError,
+    this.appliedStepsUnverified = false,
   });
 
   @override
@@ -249,6 +254,9 @@ class LibraryUpdateRepository implements LibraryUpdateService {
   final LocalDbVersionReader versionReader;
   final PatchDownloader downloader;
   final LibraryDbRecoveryService recovery;
+
+  /// סימון `<db>.unverified`: תוכן ה-DB לא אומת ב-hash (שרשרת מאומתת-בסוף).
+  final OfflineLibraryDbRecoveryService unverifiedMarker;
   final LibraryRuntimeRefreshService refreshService;
   final FullDbExtractor fullDbExtractor;
   final int maxFullDbBytes;
@@ -275,6 +283,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     this.versionReader = const LocalDbVersionReader(),
     required this.downloader,
     this.recovery = const LibraryDbRecoveryService(),
+    this.unverifiedMarker = const OfflineLibraryDbRecoveryService(),
     this.refreshService = const LibraryRuntimeRefreshService(),
     FullDbExtractor? fullDbExtractor,
     this.maxFullDbBytes = kDefaultMaxExtractedBytes,
@@ -468,6 +477,18 @@ class LibraryUpdateRepository implements LibraryUpdateService {
       'download=${plan.totalDownloadSize}B, '
       'extracted=${plan.deltaUncompressedBytes}B',
     );
+    // שרשרת קודמת נקטעה לפני שאומתה: הצעד הראשון מאמת גם את מצב ההתחלה.
+    final startsUnverified = await File(
+      unverifiedMarker.unverifiedMarkerPathFor(dbPath),
+    ).exists();
+    final markerVersion = unverifiedMarker.unverifiedVersion(dbPath);
+    final startState = startsUnverified
+        ? 'unverified (marker v${markerVersion ?? '?'})'
+        : 'trusted';
+    timings.describe(
+      'verification: ${pipeline.chainVerification.name}, '
+      'start state: $startState',
+    );
     // לפני בדיקת המקום: patch של תוכנית אחרת שנשאר בקאש תופס גיגה-בייטים
     // שבלעדיהם הבדיקה תיכשל, והניקוי שבסוף לא היה מגיע לעולם.
     await _deleteStalePatchFiles(cacheDir, steps);
@@ -480,6 +501,8 @@ class LibraryUpdateRepository implements LibraryUpdateService {
       timings: timings,
       progress: progress,
       isCancelled: isCancelled,
+      verification: pipeline.chainVerification,
+      startsUnverified: startsUnverified,
       hintFile: hintFile,
       tableBytesFile: tableBytesFile,
       verifyTotalHint: verifyTotalHint,
@@ -590,6 +613,11 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     final step = run.steps[i];
     final label = 'step ${i + 1}/${run.steps.length}';
     final overlapped = pipeline == LibraryUpdatePipeline.overlapped;
+    final verification = run.verificationFor(i);
+    // צעד שאינו מאמת לא מדווח בתים, ואסור שישאיר את הספירה של קודמו.
+    if (run.verification == LibraryChainVerification.onceOnLastStep) {
+      run.lastVerifyDone = 0;
+    }
     // ביטול בדיוק אחרי החילוץ ולפני ההחלה — עוצרים לפני שנוגעים ב-DB.
     _throwIfCancelled(run.isCancelled);
     report(LibraryUpdatePhase.applying);
@@ -624,6 +652,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         dbPath: run.dbPath,
         patchPath: patchPath,
         step: step,
+        verification: verification,
         runId: run.runId,
         stepIndex: i,
         totalSteps: run.steps.length,
@@ -645,7 +674,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
           run.lastVerifyDone = done;
           report(
             LibraryUpdatePhase.applying,
-            stage: 'verifyToHash',
+            stage: currentStage ?? 'verifyToHash',
             applyProgress: _fraction(done, total),
           );
         },
@@ -654,8 +683,18 @@ class LibraryUpdateRepository implements LibraryUpdateService {
       stageClock.close();
       run.timings.record('$label apply (total)', applyTimer.elapsed);
     }
+    if (verification.toHash &&
+        run.verification == LibraryChainVerification.onceOnLastStep) {
+      run.timings.describe(_describeLastStepVerification(stepResult));
+    }
     await _recordAppliedStep(run, step, stepResult);
   }
+
+  static String _describeLastStepVerification(PatchApplyResult result) =>
+      result.verifiedTables.isEmpty
+      ? 'verify (last step, full)'
+      : 'verify (last step, partial: ${result.verifiedTables.length} tables, '
+            'skipped ${result.deferredTables.length})';
 
   Future<void> _recordAppliedStep(
     _DeltaRun run,
@@ -663,12 +702,22 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     PatchApplyResult stepResult,
   ) async {
     run.result = run.result.addStep(stepResult);
-    run.lastAppliedManifest = step.manifest;
     final deferred = stepResult.deferredTables.toSet();
-    final previousDeferred = run.deferredIntersection;
-    run.deferredIntersection = previousDeferred == null
-        ? deferred
-        : previousDeferred.intersection(deferred);
+    switch (run.verification) {
+      case LibraryChainVerification.everyStep:
+        run.lastAppliedManifest = step.manifest;
+        final previousDeferred = run.deferredIntersection;
+        run.deferredIntersection = previousDeferred == null
+            ? deferred
+            : previousDeferred.intersection(deferred);
+      case LibraryChainVerification.onceOnLastStep:
+        // הטבלאות שהצעד שינה בפועל מאומתות בצעד האחרון; אין מעבר deferred.
+        run.changedEarlier.addAll([
+          for (final counts in [stepResult.upserts, stepResult.deletes])
+            for (final entry in counts.entries)
+              if (entry.value > 0) entry.key,
+        ]);
+    }
     if (stepResult.verifyTableBytes.isNotEmpty) {
       final mergedTableBytes = {
         ...?run.verifyTableBytes,
@@ -714,6 +763,8 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         cause: error,
         appliedResult: run.result,
         refreshError: refreshError,
+        appliedStepsUnverified:
+            run.verification == LibraryChainVerification.onceOnLastStep,
       ),
       stackTrace,
     );
@@ -1446,6 +1497,8 @@ class LibraryUpdateRepository implements LibraryUpdateService {
             _throwIfCancelled(isCancelled);
             _deleteDbWithSidecarsQuietly(dbPath);
             File(newDbPath).renameSync(dbPath);
+            // ה-DB המלא אומת (quick_check וארכיון מאומת); הסימון כבר מיותר.
+            unverifiedMarker.clearUnverified(dbPath);
             _deleteQuietly('$newDbPath-wal');
             _deleteQuietly('$newDbPath-shm');
             final cleanup = recovery.finishSuccessAsync(dbPath);
@@ -1486,6 +1539,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     required String dbPath,
     required String patchPath,
     required PatchEdge step,
+    required StepVerification verification,
     required String runId,
     required int stepIndex,
     required int totalSteps,
@@ -1557,6 +1611,8 @@ class LibraryUpdateRepository implements LibraryUpdateService {
       Object? failure;
       LibraryUpdateDatabaseBusyException? busyFailure;
       var applyStarted = false;
+      var markerWritten = false;
+      var markerExistedBefore = false;
       final applyTimer = Stopwatch()..start();
       try {
         // PatchApplier פותח transaction רגיל, שתופס נעילת כתיבה רק בכתיבה
@@ -1581,13 +1637,24 @@ class LibraryUpdateRepository implements LibraryUpdateService {
             createBackup: false,
           ),
         );
+        // נכתב לפני ההחלה, כדי לכסות גם קריסה אחרי ה-COMMIT; כשל בכתיבה עוצר
+        // את הצעד לפני שה-DB משתנה.
+        if (verification.leavesUnverified) {
+          final markerPath = unverifiedMarker.unverifiedMarkerPathFor(dbPath);
+          markerExistedBefore = await File(markerPath).exists();
+          markerWritten = true;
+          await timings.measure(
+            '$label mark unverified',
+            () => _markUnverified(markerPath, step.toVersion),
+          );
+        }
         final booksTouched = await timings.measure(
           '$label PatchApplier isolate',
           () => _applyPatchInIsolate(
             applier: applier,
             dbPath: dbPath,
             patchPath: patchPath,
-            manifest: step.manifest,
+            verification: verification,
             verifyTotalBytesHint: verifyTotalBytesHint,
             verifyTableBytesHint: verifyTableBytesHint,
             onStage: (stage) {
@@ -1599,6 +1666,11 @@ class LibraryUpdateRepository implements LibraryUpdateService {
           ),
         );
         DbReadWorker.clearBookCacheIfRunning();
+        if (verification.clearsUnverified) {
+          await _deleteQuietlyAsync(
+            unverifiedMarker.unverifiedMarkerPathFor(dbPath),
+          );
+        }
         recovery.finishSuccess(dbPath);
         return booksTouched;
       } catch (error, stackTrace) {
@@ -1606,6 +1678,9 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         report.applyElapsedMs = applyTimer.elapsedMilliseconds;
         if (applyStarted) {
           report.rollbackResult = await _rollbackQuietly(dbPath);
+        }
+        if (markerWritten && !markerExistedBefore) {
+          await _clearMarkerIfNotAdvanced(dbPath, step.fromVersion);
         }
         if (error is sqlite3.SqliteException && error.resultCode == 8) {
           throw LibraryUpdateReadOnlyException(p.dirname(dbPath));
@@ -1736,6 +1811,26 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     }
   }
 
+  /// בפורמט של `markUnverified` במנוע, אך אסינכרוני: flush סינכרוני על דיסק
+  /// איטי חוסם את ה-UI בזמן שה-patch הבא מחולץ.
+  Future<void> _markUnverified(String markerPath, int version) {
+    final marker = File(markerPath);
+    return marker.writeAsString(jsonEncode({'version': version}), flush: true);
+  }
+
+  /// צעד שנכשל כשה-DB נשאר בגרסת ההתחלה לא השאיר תוכן לא מאומת. ההכרעה לפי
+  /// הגרסה בלבד, ולא לפי סוג הכשל.
+  Future<void> _clearMarkerIfNotAdvanced(String dbPath, int fromVersion) async {
+    try {
+      final local = await _readLocalVersion(versionReader, dbPath);
+      if (local.dbVersion != fromVersion) return;
+      final marker = unverifiedMarker.unverifiedMarkerPathFor(dbPath);
+      await _deleteQuietlyAsync(marker);
+    } catch (_) {
+      // לא ברור מה מצב ה-DB: הסימון נשאר, והריצה הבאה תאמת.
+    }
+  }
+
   /// rollback שנכשל אינו מחליף את הכשל המקורי של ההחלה.
   Future<String> _rollbackQuietly(String dbPath) async {
     try {
@@ -1812,7 +1907,7 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     required PatchApplier applier,
     required String dbPath,
     required String patchPath,
-    required DeltaManifest manifest,
+    required StepVerification verification,
     int? verifyTotalBytesHint,
     Map<String, int>? verifyTableBytesHint,
     void Function(String stage)? onStage,
@@ -1836,7 +1931,10 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         applier: applier,
         dbPath: dbPath,
         patchPath: patchPath,
-        manifest: manifest,
+        manifest: verification.manifest,
+        verifyFromHash: verification.fromHash,
+        verifyToHash: verification.toHash,
+        partialVerification: verification.partial,
         verifyTotalBytesHint: verifyTotalBytesHint,
         verifyTableBytesHint: verifyTableBytesHint,
         sendPort: port.sendPort,
@@ -1855,6 +1953,9 @@ class LibraryUpdateRepository implements LibraryUpdateService {
     required String dbPath,
     required String patchPath,
     required DeltaManifest manifest,
+    required bool verifyFromHash,
+    required bool verifyToHash,
+    required bool partialVerification,
     required SendPort sendPort,
     int? verifyTotalBytesHint,
     Map<String, int>? verifyTableBytesHint,
@@ -1866,16 +1967,16 @@ class LibraryUpdateRepository implements LibraryUpdateService {
         manifest: manifest,
         verifyTotalBytesHint: verifyTotalBytesHint,
         verifyTableBytesHint: verifyTableBytesHint,
-        // האימות החלקי הוא opt-in ב-updater: הריפוזיטורי משלים אותו במעבר
-        // read-only על deferredTables אחרי ה-commit (ראו _verifyDeferredTables).
-        enablePartialTableVerification: true,
-        // verifyFromHash=false: verifyToHash אחרי ה-apply הוא הערובה האמיתית —
-        // אם המקור שונה, ה-toHash ייכשל וה-transaction יתגלגל אחורה. הבדיקה
-        // המקדימה רק כפילה קריאה של כל ה-DB (5.5GB) לחינם.
-        verifyFromHash: false,
+        // האימות החלקי הוא opt-in ב-updater: במסלול everyStep הריפוזיטורי
+        // משלים אותו במעבר read-only על deferredTables אחרי ה-commit.
+        enablePartialTableVerification: partialVerification,
+        // verifyFromHash רק כשהריצה מתחילה ממסד לא מאומת: אחרת verifyToHash
+        // הוא הערובה, וכשל בו מגלגל את ה-transaction אחורה.
+        verifyFromHash: verifyFromHash,
+        verifyToHash: verifyToHash,
         // checkForeignKeys=false: התאמת ה-hash של הטבלאות שנגעו בהן ל-DB
         // הקנוני שוללת הפרות שה-patch יצר; הטבלאות האחרות נבדקות במעבר
-        // deferred שאחרי ה-commit. כך נמנעת סריקת FK מלאה נוספת.
+        // deferred (everyStep) או נשענות על התחלה מהימנה. אין סריקת FK מלאה.
         checkForeignKeys: false,
         onStage: (stage) => sendPort.send(stage),
         onVerifyProgress: (done, total) => sendPort.send((done, total)),
@@ -2011,6 +2112,8 @@ class _DeltaRun {
     required this.timings,
     required this.progress,
     required this.isCancelled,
+    required this.verification,
+    required this.startsUnverified,
     required this.hintFile,
     required this.tableBytesFile,
     required this.verifyTotalHint,
@@ -2024,6 +2127,10 @@ class _DeltaRun {
   final LibraryUpdateTimings timings;
   final LibraryUpdateRunProgress progress;
   final bool Function()? isCancelled;
+  final LibraryChainVerification verification;
+
+  /// המסד שהריצה התחילה ממנו סומן כלא-מאומת (שרשרת קודמת נקטעה).
+  final bool startsUnverified;
   final File hintFile;
   final File tableBytesFile;
   final String runId;
@@ -2035,8 +2142,20 @@ class _DeltaRun {
   var result = const LibraryDeltaApplyResult();
 
   /// הטבלאות שאף צעד לא אימת — מועמדות לבדיקת סטייה אחרי סיום השרשרת.
+  /// רק ב-[LibraryChainVerification.everyStep].
   Set<String>? deferredIntersection;
   DeltaManifest? lastAppliedManifest;
+
+  /// הטבלאות שצעדים קודמים שינו; רק ב-[LibraryChainVerification.onceOnLastStep].
+  final changedEarlier = <String>{};
+
+  StepVerification verificationFor(int index) => stepVerification(
+    mode: verification,
+    chain: [for (final step in steps) step.manifest],
+    index: index,
+    startsUnverified: startsUnverified,
+    changedEarlier: changedEarlier,
+  );
 
   /// ה-patch של הצעד הבא, שמובא בזמן שהנוכחי מוחל (רק ב-overlapped).
   ({StagedPatch patch, LibraryUpdateStepProgress progress})? pending;

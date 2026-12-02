@@ -832,6 +832,47 @@ void main() {
     timeout: const Timeout(Duration(seconds: 30)),
   );
 
+  test('הורדה מלאה שהחליפה את ה-DB מוחקת סימון "לא מאומת"', () async {
+    final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+    _writeDb(dbPath, version: 1, marker: 'old');
+    const markers = OfflineLibraryDbRecoveryService();
+    markers.markUnverified(dbPath, 1);
+
+    await _localFullDownloadRepository(
+      tmp: tmp,
+      dbPath: dbPath,
+      refreshService: _NoopRefreshService(),
+    ).applyFullDownload(_localFullDownloadPlan());
+
+    expect(_readMarker(dbPath), 'new');
+    expect(File(markers.unverifiedMarkerPathFor(dbPath)).existsSync(), isFalse);
+  });
+
+  test('הורדה מלאה שנכשלה לפני ההחלפה משאירה את סימון "לא מאומת"', () async {
+    final dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+    _writeDb(dbPath, version: 1, marker: 'old');
+    const markers = OfflineLibraryDbRecoveryService();
+    markers.markUnverified(dbPath, 1);
+
+    await expectLater(
+      _localFullDownloadRepository(
+        tmp: tmp,
+        dbPath: dbPath,
+        fullDbExtractor:
+            (
+              archive,
+              output, {
+              required maxOutputBytes,
+              isCancelled,
+              onProgress,
+            }) async => throw const FileSystemException('disk full'),
+      ).applyFullDownload(_localFullDownloadPlan()),
+      throwsA(isA<FileSystemException>()),
+    );
+
+    expect(markers.unverifiedVersion(dbPath), 1);
+  });
+
   group('applyFullDownload: בדיקת מקום פנוי לפני ההורדה', () {
     const oneGb = 1 << 30;
 
@@ -2717,6 +2758,597 @@ void main() {
     );
   });
 
+  group('אימות פעם אחת בשרשרת מהכונן', () {
+    late String dbPath;
+    late String applyLog;
+    late List<String> snapshots;
+    final events = <LibraryUpdateProgress>[];
+    const markers = OfflineLibraryDbRecoveryService();
+
+    String markerPath() => markers.unverifiedMarkerPathFor(dbPath);
+
+    setUp(() {
+      events.clear();
+      AppPaths.debugOverrideDataRootPath(tmp.path);
+      dbPath = p.join(tmp.path, DatabaseConstants.databaseFileName);
+      applyLog = p.join(tmp.path, 'apply-log.txt');
+      snapshots = [
+        for (var v = 1; v <= 4; v++) p.join(tmp.path, 'expected$v.db'),
+      ];
+      for (var v = 1; v <= 4; v++) {
+        _writeSchema4SourceDb(
+          snapshots[v - 1],
+          version: v,
+          sourceName: 'v$v',
+          authorName: 'same',
+        );
+      }
+      _writeSchema4SourceDb(
+        dbPath,
+        version: 1,
+        sourceName: 'v1',
+        authorName: 'same',
+      );
+      for (var v = 1; v <= 3; v++) {
+        _writeSourcePatch(
+          p.join(tmp.path, 'patch-$v-${v + 1}.db'),
+          fromVersion: v,
+          toVersion: v + 1,
+          sourceName: 'v${v + 1}',
+        );
+      }
+    });
+
+    tearDown(() async {
+      await ErrorLogFile.flushPending(timeout: const Duration(seconds: 30));
+      AppPaths.debugOverrideDataRootPath(null);
+    });
+
+    LibraryUpdatePlan plan({
+      int steps = 3,
+      bool tableMaps = false,
+      String? lastToHash,
+      int? brokenStep,
+    }) => _schema4DeltaPlan([
+      for (var v = 1; v <= steps; v++)
+        _schema4Edge(
+          fromVersion: v,
+          toVersion: v + 1,
+          patchName: 'patch-$v-${v + 1}.db',
+          fromHash: v == brokenStep
+              ? 'republished'
+              : _logicalHash(snapshots[v - 1]),
+          toHash: v == steps && lastToHash != null
+              ? lastToHash
+              : _logicalHash(snapshots[v]),
+          fromTableHashes: tableMaps ? _tableHashes(snapshots[v - 1]) : null,
+          toTableHashes: tableMaps ? _tableHashes(snapshots[v]) : null,
+        ),
+    ]);
+
+    _StagingDownloader downloader({
+      Future<void> Function(String file, bool Function()? isCancelled)? onFetch,
+    }) => _StagingDownloader({
+      for (var v = 1; v <= 3; v++)
+        'patch-$v-${v + 1}.db': p.join(tmp.path, 'patch-$v-${v + 1}.db'),
+    }, onFetch: onFetch);
+
+    LibraryUpdateRepository build(
+      PatchDownloader downloader, {
+      LibraryUpdatePipeline pipeline = LibraryUpdatePipeline.overlapped,
+      LibraryDbRecoveryService recovery = const LibraryDbRecoveryService(),
+      PatchApplier? applier,
+    }) => LibraryUpdateRepository(
+      fullDbSizeProbe: (_) async => null,
+      plans: NetworkLibraryUpdatePlans(_unusedDiscovery()),
+      downloader: downloader,
+      refreshService: _NoopRefreshService(),
+      recovery: recovery,
+      dbPathProvider: () => dbPath,
+      dataRootProvider: () async => tmp.path,
+      nowTimestamp: () => '2026-12-02T00:00:00Z',
+      pipeline: pipeline,
+      diskSpaceProvider: (_) async =>
+          const DiskSpaceInfo(volumeId: 'V:', freeBytes: 1 << 40),
+      applierProvider: () async => applier ?? _RecordingApplier(applyLog),
+    );
+
+    List<String> appliedSteps() => File(applyLog).readAsLinesSync();
+
+    Future<String> readLog() async {
+      await ErrorLogFile.flushPending(timeout: const Duration(seconds: 30));
+      final file = ErrorLogFile.resolveFile();
+      return file.existsSync() ? file.readAsStringSync() : '';
+    }
+
+    test(
+      'צעדי ביניים אינם מאמתים, והצעד האחרון מאמת את כל המסד פעם אחת',
+      () async {
+        final result = await build(
+          downloader(),
+        ).applyDeltaPlan(plan(), onProgress: events.add);
+
+        expect(result.appliedSteps, 3);
+        expect(_readSourceName(dbPath), 'v4');
+        expect(appliedSteps(), [
+          '2 from=false to=false partial=false',
+          '3 from=false to=false partial=false',
+          '4 from=false to=true partial=false',
+        ]);
+        expect(
+          {
+            for (final e in events)
+              if (e.stage == 'verifyToHash') e.stepIndex,
+          },
+          {2},
+        );
+        expect(File(markerPath()).existsSync(), isFalse);
+        final log = await readLog();
+        expect(log, contains('verify (last step, full)'));
+        expect(log, contains('step 1/3 mark unverified'));
+        expect(log, contains('step 2/3 mark unverified'));
+        expect(log, isNot(contains('step 3/3 mark unverified')));
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'עם hash לכל טבלה הצעד האחרון מאמת חלקית, בלי מעבר deferred',
+      () async {
+        await build(
+          downloader(),
+        ).applyDeltaPlan(plan(tableMaps: true), onProgress: events.add);
+
+        expect(appliedSteps().last, '4 from=false to=true partial=true');
+        expect(events.map((e) => e.stage), isNot(contains('verifyDeferred')));
+        final log = await readLog();
+        expect(log, contains('verify (last step, partial: '));
+        expect(log, isNot(contains('deferred verification')));
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'טבלה שאף צעד לא נגע בה נשענת על התחלה מהימנה ואינה נבדקת בסוף',
+      () async {
+        File(dbPath).deleteSync();
+        _writeSchema4SourceDb(
+          dbPath,
+          version: 1,
+          sourceName: 'v1',
+          authorName: 'סוטה',
+        );
+
+        final result = await build(
+          downloader(),
+        ).applyDeltaPlan(plan(tableMaps: true), onProgress: events.add);
+
+        expect(result.appliedSteps, 3);
+        expect(events.map((e) => e.stage), isNot(contains('verifyDeferred')));
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    for (final (gateVersion, markedVersion) in [(3, 2), (4, 3)]) {
+      test(
+        'הסימון נשאר בגרסת הצעד האחרון שלא אומת בזמן החלת צעד $gateVersion',
+        () async {
+          final gate = _StepGateRecovery(gateVersion);
+          final update = build(
+            downloader(),
+            recovery: gate,
+          ).applyDeltaPlan(plan());
+
+          await gate.reached.future.timeout(const Duration(seconds: 10));
+          expect(markers.unverifiedVersion(dbPath), markedVersion);
+          expect(_readSourceName(dbPath), 'v$markedVersion');
+          gate.release.complete();
+          await update;
+
+          expect(File(markerPath()).existsSync(), isFalse);
+        },
+        timeout: const Timeout(Duration(seconds: 60)),
+      );
+    }
+
+    test(
+      'כשל באימות האחרון משאיר את הסימון וצף כחריגה שה-BLoC מכיר',
+      () async {
+        await expectLater(
+          build(downloader()).applyDeltaPlan(plan(lastToHash: 'bad')),
+          throwsA(
+            isA<PartiallyAppliedLibraryDeltaException>()
+                .having((e) => e.appliedResult.appliedSteps, 'applied', 2)
+                .having((e) => e.appliedStepsUnverified, 'unverified', true)
+                .having(
+                  (e) => e.cause,
+                  'cause',
+                  isA<PatchApplyException>().having(
+                    (c) => c.isContentMismatch,
+                    'isContentMismatch',
+                    isTrue,
+                  ),
+                ),
+          ),
+        );
+
+        expect(markers.unverifiedVersion(dbPath), 3);
+        expect(_readSourceName(dbPath), 'v3');
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'שרשרת של צעד אחד: כשל באימות זורק את החריגה עצמה, בלי סימון',
+      () async {
+        await expectLater(
+          build(
+            downloader(),
+          ).applyDeltaPlan(plan(steps: 1, lastToHash: 'bad')),
+          throwsA(
+            isA<PatchApplyException>().having(
+              (e) => e.isContentMismatch,
+              'isContentMismatch',
+              isTrue,
+            ),
+          ),
+        );
+
+        expect(File(markerPath()).existsSync(), isFalse);
+        expect(_readSourceName(dbPath), 'v1');
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'שרשרת של צעד אחד מאמתת ואינה כותבת סימון',
+      () async {
+        await build(downloader()).applyDeltaPlan(plan(steps: 1));
+
+        expect(appliedSteps(), ['2 from=false to=true partial=false']);
+        expect(await readLog(), isNot(contains('mark unverified')));
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'הבאה שנכשלה בין צעדים משאירה את הסימון ואת הצעדים שהוחלו',
+      () async {
+        final fetcher = downloader(
+          onFetch: (file, _) async {
+            if (file == 'patch-3-4.db') throw StateError('fetch failed');
+          },
+        );
+
+        await expectLater(
+          build(fetcher).applyDeltaPlan(plan()),
+          throwsA(
+            isA<PartiallyAppliedLibraryDeltaException>()
+                .having((e) => e.appliedResult.appliedSteps, 'applied', 2)
+                .having((e) => e.cause, 'cause', isA<StateError>()),
+          ),
+        );
+
+        expect(markers.unverifiedVersion(dbPath), 3);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'ריצה שמתחילה עם סימון מאמתת את מצב ההתחלה ומוחקת את הסימון רק בסוף',
+      () async {
+        markers.markUnverified(dbPath, 7);
+        final gate = _StepGateRecovery(4);
+        final update = build(
+          downloader(),
+          recovery: gate,
+        ).applyDeltaPlan(plan());
+
+        await gate.reached.future.timeout(const Duration(seconds: 10));
+        expect(File(markerPath()).existsSync(), isTrue);
+        gate.release.complete();
+        await update;
+
+        expect(appliedSteps(), [
+          '2 from=true to=false partial=false',
+          '3 from=false to=false partial=false',
+          '4 from=false to=true partial=false',
+        ]);
+        expect(File(markerPath()).existsSync(), isFalse);
+        expect(await readLog(), contains('start state: unverified'));
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'סימון ומצב התחלה שסטה: האימות המקדים נכשל, והסימון נשאר',
+      () async {
+        File(dbPath).deleteSync();
+        _writeSchema4SourceDb(
+          dbPath,
+          version: 1,
+          sourceName: 'v1',
+          authorName: 'סוטה',
+        );
+        markers.markUnverified(dbPath, 7);
+
+        await expectLater(
+          build(downloader()).applyDeltaPlan(plan()),
+          throwsA(
+            isA<PatchApplyException>().having(
+              (e) => e.hashMismatchStage,
+              'stage',
+              PatchHashMismatchStage.fromContentHash,
+            ),
+          ),
+        );
+
+        expect(File(markerPath()).existsSync(), isTrue);
+        expect(_readSourceName(dbPath), 'v1');
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'עדכון מהרשת: כל צעד מאמת, ואין סימון',
+      () async {
+        final gate = _StepGateRecovery(3);
+        final update = build(
+          downloader(),
+          pipeline: LibraryUpdatePipeline.sequential,
+          recovery: gate,
+        ).applyDeltaPlan(plan(steps: 2));
+
+        await gate.reached.future.timeout(const Duration(seconds: 10));
+        expect(File(markerPath()).existsSync(), isFalse);
+        gate.release.complete();
+        await update;
+
+        expect(appliedSteps(), [
+          '2 from=false to=true partial=true',
+          '3 from=false to=true partial=true',
+        ]);
+        expect(File(markerPath()).existsSync(), isFalse);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'עדכון מהרשת עם סימון: הצעד הראשון מאמת התחלה ומוחק את הסימון',
+      () async {
+        markers.markUnverified(dbPath, 7);
+        final gate = _StepGateRecovery(3);
+        final update = build(
+          downloader(),
+          pipeline: LibraryUpdatePipeline.sequential,
+          recovery: gate,
+        ).applyDeltaPlan(plan(steps: 2));
+
+        await gate.reached.future.timeout(const Duration(seconds: 10));
+        expect(File(markerPath()).existsSync(), isFalse);
+        gate.release.complete();
+        await update;
+
+        expect(appliedSteps(), [
+          '2 from=true to=true partial=true',
+          '3 from=false to=true partial=true',
+        ]);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'כשל busy בצעד הראשון על התחלה מהימנה: אין סימון, והניסיון הבא לא מאמת',
+      () async {
+        await expectLater(
+          build(
+            downloader(),
+            applier: const _BusyApplier(busyToVersion: 2),
+          ).applyDeltaPlan(plan()),
+          throwsA(isA<LibraryUpdateDatabaseBusyException>()),
+        );
+
+        expect(File(markerPath()).existsSync(), isFalse);
+        expect(_readSourceName(dbPath), 'v1');
+
+        await build(downloader()).applyDeltaPlan(plan(steps: 1));
+        expect(appliedSteps(), ['2 from=false to=true partial=false']);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'כשל busy בצעד מאוחר אחרי שצעד הוחל: הסימון נשאר',
+      () async {
+        await expectLater(
+          build(
+            downloader(),
+            applier: const _BusyApplier(busyToVersion: 3),
+          ).applyDeltaPlan(plan()),
+          throwsA(
+            isA<PartiallyAppliedLibraryDeltaException>()
+                .having((e) => e.appliedResult.appliedSteps, 'applied', 1)
+                .having(
+                  (e) => e.cause,
+                  'cause',
+                  isA<LibraryUpdateDatabaseBusyException>(),
+                ),
+          ),
+        );
+
+        expect(markers.unverifiedVersion(dbPath), 3);
+        expect(_readSourceName(dbPath), 'v2');
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'כשל busy בצעד הראשון כשכבר היה סימון: הסימון נשאר',
+      () async {
+        markers.markUnverified(dbPath, 7);
+
+        await expectLater(
+          build(
+            downloader(),
+            applier: const _BusyApplier(busyToVersion: 2),
+          ).applyDeltaPlan(plan()),
+          throwsA(isA<LibraryUpdateDatabaseBusyException>()),
+        );
+
+        expect(File(markerPath()).existsSync(), isTrue);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'ביטול באמצע שרשרת מהכונן משאיר את הסימון',
+      () async {
+        var cancelled = false;
+        final gate = _StepGateRecovery(3);
+        final update = build(
+          downloader(),
+          recovery: gate,
+        ).applyDeltaPlan(plan(), isCancelled: () => cancelled);
+        final surfaced = expectLater(
+          update,
+          throwsA(
+            isA<PartiallyAppliedLibraryDeltaException>()
+                .having((e) => e.appliedResult.appliedSteps, 'applied', 2)
+                .having(
+                  (e) => e.cause,
+                  'cause',
+                  isA<PatchDownloadCancelled>(),
+                ),
+          ),
+        );
+
+        await gate.reached.future.timeout(const Duration(seconds: 10));
+        cancelled = true;
+        gate.release.complete();
+        await surfaced;
+
+        expect(markers.unverifiedVersion(dbPath), 3);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'סימון + שרשרת של צעד אחד: מאמת התחלה ותוצאה, ומוחק את הסימון',
+      () async {
+        markers.markUnverified(dbPath, 7);
+
+        await build(downloader()).applyDeltaPlan(plan(steps: 1));
+
+        expect(appliedSteps(), ['2 from=true to=true partial=false']);
+        expect(File(markerPath()).existsSync(), isFalse);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'כשל באימות האחרון ברשת: אין סימון, והחריגה אינה מסומנת כלא מאומתת',
+      () async {
+        await expectLater(
+          build(
+            downloader(),
+            pipeline: LibraryUpdatePipeline.sequential,
+          ).applyDeltaPlan(plan(steps: 2, lastToHash: 'bad')),
+          throwsA(
+            isA<PartiallyAppliedLibraryDeltaException>()
+                .having((e) => e.appliedResult.appliedSteps, 'applied', 1)
+                .having((e) => e.appliedStepsUnverified, 'unverified', false),
+          ),
+        );
+
+        expect(File(markerPath()).existsSync(), isFalse);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'שרשרת שבורה לפי hash ברמת הריפוזיטורי: מאמתים את כל המסד',
+      () async {
+        await build(
+          downloader(),
+        ).applyDeltaPlan(plan(tableMaps: true, brokenStep: 2));
+
+        expect(appliedSteps().last, '4 from=false to=true partial=false');
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'טבלה שצעד מוקדם שינה בפועל נבדקת בסוף גם כשהמפות שבמניפסט זהות',
+      () async {
+        final patch = sqlite3.sqlite3.open(p.join(tmp.path, 'patch-1-2.db'));
+        try {
+          patch.execute(
+            'CREATE TABLE upsert_author (id INTEGER PRIMARY KEY, name TEXT)',
+          );
+          patch.execute("INSERT INTO upsert_author VALUES (1, 'drift')");
+        } finally {
+          patch.close();
+        }
+
+        await expectLater(
+          build(downloader()).applyDeltaPlan(plan(tableMaps: true)),
+          throwsA(
+            isA<PartiallyAppliedLibraryDeltaException>().having(
+              (e) => e.cause,
+              'cause',
+              isA<PatchApplyException>().having(
+                (c) => c.mismatchedTables,
+                'tables',
+                contains('author'),
+              ),
+            ),
+          ),
+        );
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'הורדה מלאה מנקה את הסימון, ודלתא שאחריה מתחילה ממצב מהימן',
+      () async {
+        markers.markUnverified(dbPath, 5);
+
+        await _localFullDownloadRepository(
+          tmp: tmp,
+          dbPath: dbPath,
+          refreshService: _NoopRefreshService(),
+          fullDbExtractor:
+              (
+                archivePath,
+                outputPath, {
+                required maxOutputBytes,
+                isCancelled,
+                onProgress,
+              }) async {
+                File(snapshots[0]).copySync(outputPath);
+              },
+        ).applyFullDownload(
+          LibraryUpdatePlan.fullDownload(
+            localVersion: 1,
+            targetVersion: 1,
+            asset: const ReleaseAsset(
+              name: DatabaseConstants.databaseArchiveFileName,
+              downloadUrl: 'https://x/seforim.db.zst',
+              size: 1,
+            ),
+            releaseTag: 'v1',
+          ),
+        );
+        expect(File(markerPath()).existsSync(), isFalse);
+
+        await build(downloader()).applyDeltaPlan(plan());
+
+        expect(appliedSteps().first, '2 from=false to=false partial=false');
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+  });
+
   group('שחרור המקור בהורדה מלאה', () {
     late String dbPath;
 
@@ -4034,6 +4666,49 @@ class _BusyApplier extends PatchApplier {
   }
 }
 
+/// מתעד כל קריאת apply בקובץ: ה-apply רץ ב-isolate, וזיכרון אינו חוזר ממנו.
+class _RecordingApplier extends PatchApplier {
+  const _RecordingApplier(this.logPath);
+
+  final String logPath;
+
+  @override
+  PatchApplyResult apply({
+    required String dbPath,
+    required String patchPath,
+    required DeltaManifest manifest,
+    bool verifyFromHash = true,
+    bool checkForeignKeys = true,
+    bool verifyToHash = true,
+    void Function(String stage)? onStage,
+    void Function(int hashedBytes, int totalBytes)? onVerifyProgress,
+    void Function(int rowsDone, int rowsTotal)? onApplyProgress,
+    int? verifyTotalBytesHint,
+    Map<String, int>? verifyTableBytesHint,
+    bool enablePartialTableVerification = false,
+  }) {
+    File(logPath).writeAsStringSync(
+      '${manifest.toVersion} from=$verifyFromHash to=$verifyToHash '
+      'partial=$enablePartialTableVerification\n',
+      mode: FileMode.append,
+    );
+    return super.apply(
+      dbPath: dbPath,
+      patchPath: patchPath,
+      manifest: manifest,
+      verifyFromHash: verifyFromHash,
+      checkForeignKeys: checkForeignKeys,
+      verifyToHash: verifyToHash,
+      onStage: onStage,
+      onVerifyProgress: onVerifyProgress,
+      onApplyProgress: onApplyProgress,
+      verifyTotalBytesHint: verifyTotalBytesHint,
+      verifyTableBytesHint: verifyTableBytesHint,
+      enablePartialTableVerification: enablePartialTableVerification,
+    );
+  }
+}
+
 class _ThrowingRefreshService extends LibraryRuntimeRefreshService {
   bool called = false;
 
@@ -4191,6 +4866,7 @@ PatchEdge _schema4Edge({
   required int toVersion,
   required String patchName,
   required String toHash,
+  String fromHash = 'unused',
   Map<String, String>? fromTableHashes,
   Map<String, String>? toTableHashes,
 }) {
@@ -4200,7 +4876,7 @@ PatchEdge _schema4Edge({
     'fromSchemaVersion': 4,
     'toSchemaVersion': 4,
     'patchFormatVersion': 4,
-    'fromContentHash': 'unused',
+    'fromContentHash': fromHash,
     'toContentHash': toHash,
     'fromTableContentHashes': ?fromTableHashes,
     'toTableContentHashes': ?toTableHashes,

@@ -527,13 +527,21 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
       if (mismatchReason != null) {
         final fallback = _fullFallbackOf(plan, reason: mismatchReason);
         if (fallback != null) {
+          final size = _formatSize(fallback.totalDownloadSize);
           emit(
             LibraryUpdateState(
               status: LibraryUpdateStatus.needsFullConfirmation,
-              message: LibraryMessages.fullLibraryDownloadRequired(
-                mismatchReason,
-                _formatSize(fallback.totalDownloadSize),
-              ),
+              message:
+                  e is PartiallyAppliedLibraryDeltaException &&
+                      e.appliedStepsUnverified
+                  ? LibraryMessages.fullLibraryDownloadRequiredUnverified(
+                      mismatchReason,
+                      size,
+                    )
+                  : LibraryMessages.fullLibraryDownloadRequired(
+                      mismatchReason,
+                      size,
+                    ),
               plan: fallback,
               hasUpdate: hasUpdate,
               changedBookIds: changedBookIds,

@@ -1,6 +1,7 @@
 import 'package:seforim_library_updater/seforim_library_updater.dart'
     show PatchDownloadCancelled;
 
+import 'library_chain_verification.dart';
 import 'library_update_repository.dart';
 
 /// כיצד ריצת דלתא מכינה את ה-patches שהיא קוראת ממקורה.
@@ -10,7 +11,13 @@ enum LibraryUpdatePipeline {
 
   /// ה-patch הבא נקרא ומחולץ בזמן שהנוכחי מוחל, והריצה מדווחת מתי המקור
   /// שוחרר. העדכון מהכונן, שקריאתו מהירה מההחלה.
-  overlapped,
+  overlapped;
+
+  /// הרשת מאמתת כל צעד; הכונן מאמת פעם אחת, בסוף השרשרת.
+  LibraryChainVerification get chainVerification => switch (this) {
+    sequential => LibraryChainVerification.everyStep,
+    overlapped => LibraryChainVerification.onceOnLastStep,
+  };
 }
 
 /// תוצאת הבאה ברקע: [path] `null` ובלי [error] פירושו שההבאה ויתרה.
