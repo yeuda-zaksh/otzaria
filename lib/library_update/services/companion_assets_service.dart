@@ -35,6 +35,17 @@ typedef TalmudRelease = ({
 
 enum CompanionAssetPhase { checking, downloading, extracting, applying }
 
+enum CompanionItem { talmud, catalog, dictionary, biographies }
+
+/// מכריע לכל פריט אם [CompanionAssetsService] רשאי לגעת בו. בלי שער — כל
+/// פריט עובר את בדיקת הגרסה של המוריד שלו.
+abstract interface class CompanionItemGate {
+  Future<bool> offers(CompanionItem item);
+
+  /// נקרא אחרי שפריט שהוצע רץ, גם כשלא הצליח.
+  Future<void> settle(CompanionItem item);
+}
+
 typedef CompanionTarExtractor =
     Future<void> Function(
       String archivePath,
@@ -84,6 +95,7 @@ class CompanionAssetsService {
   final VoidCallback _invalidateLibraryCaches;
   final String _talmudReleaseApiUrl;
   final void Function(String? libraryTag)? _scheduleSemanticVectorsUpdate;
+  final CompanionItemGate? _itemGate;
 
   CompanionAssetsService({
     http.Client Function()? clientFactory,
@@ -97,7 +109,9 @@ class CompanionAssetsService {
     VoidCallback? invalidateLibraryCaches,
     String? talmudReleaseApiUrl,
     this._scheduleSemanticVectorsUpdate,
-  }) : _clientFactory = clientFactory ?? http.Client.new,
+    CompanionItemGate? itemGate,
+  }) : _itemGate = itemGate,
+       _clientFactory = clientFactory ?? http.Client.new,
        _catalogRepository =
            catalogRepository ?? (() => ExternalCatalogRepository.instance),
        _dictionaryFactory =
@@ -145,9 +159,11 @@ class CompanionAssetsService {
     var libraryChanged = false;
 
     try {
-      if (await _ensureTalmud(onStatus, onDownloadProgress, cancelled)) {
-        libraryChanged = true;
-      }
+      final installed = await _gated(
+        CompanionItem.talmud,
+        () => _ensureTalmud(onStatus, onDownloadProgress, cancelled),
+      );
+      if (installed ?? false) libraryChanged = true;
     } on PatchDownloadCancelled {
       // ביטול של המשתמש אינו תקלה.
     } catch (e, stackTrace) {
@@ -161,76 +177,31 @@ class CompanionAssetsService {
     if (cancelled()) return libraryChanged;
 
     try {
-      if (await _ensureCatalog(onStatus, onDownloadProgress, cancelled)) {
-        libraryChanged = true;
-      }
+      final updated = await _gated(
+        CompanionItem.catalog,
+        () => _ensureCatalog(onStatus, onDownloadProgress, cancelled),
+      );
+      if (updated ?? false) libraryChanged = true;
     } catch (e) {
       debugPrint('[CompanionAssets] catalog update failed: $e');
     }
     if (cancelled()) return libraryChanged;
 
     try {
-      onStatus?.call('בודק מילון חיפוש', CompanionAssetPhase.checking);
-      final downloader = _dictionaryFactory();
-      try {
-        // ensureLatest מדווח 1.0 גם כשהמילון כבר מעודכן — לא מציגים "מוריד".
-        var announced = false;
-        await downloader.ensureLatest(
-          checkCancelled: () {
-            if (cancelled()) throw const PatchDownloadCancelled();
-          },
-          onWaitingForWifi: () => onStatus?.call(
-            CommonMessages.waitingForWifi,
-            CompanionAssetPhase.downloading,
-          ),
-          onProgress: (progress) {
-            if (progress >= 1.0) return;
-            if (!announced) {
-              announced = true;
-              onStatus?.call(
-                'מוריד מילון לחיפוש המקורב',
-                CompanionAssetPhase.downloading,
-              );
-            }
-            onDownloadProgress?.call((progress * 10000).round(), 10000);
-          },
-        );
-      } finally {
-        downloader.dispose();
-      }
+      await _gated(
+        CompanionItem.dictionary,
+        () => _ensureDictionary(onStatus, onDownloadProgress, cancelled),
+      );
     } catch (e) {
       debugPrint('[CompanionAssets] dictionary update failed: $e');
     }
     if (cancelled()) return libraryChanged;
 
     try {
-      onStatus?.call('בודק נתוני ביוגרפיות', CompanionAssetPhase.checking);
-      final biographies = _biographiesFactory();
-      try {
-        void checkCancelled() {
-          if (cancelled()) throw const PatchDownloadCancelled();
-        }
-
-        void onWaitingForWifi() => onStatus?.call(
-          CommonMessages.waitingForWifi,
-          CompanionAssetPhase.downloading,
-        );
-
-        await Future.wait<void>([
-          biographies
-              .ensureLatest(
-                checkCancelled: checkCancelled,
-                onWaitingForWifi: onWaitingForWifi,
-              )
-              .then<void>((_) {}),
-          biographies.refreshAuthorLinks(
-            checkCancelled: checkCancelled,
-            onWaitingForWifi: onWaitingForWifi,
-          ),
-        ]);
-      } finally {
-        biographies.dispose();
-      }
+      await _gated(
+        CompanionItem.biographies,
+        () => _ensureBiographies(onStatus, cancelled),
+      );
     } catch (e) {
       debugPrint('[CompanionAssets] biographies update failed: $e');
     }
@@ -242,6 +213,84 @@ class CompanionAssetsService {
       debugPrint('[CompanionAssets] semantic vectors schedule failed: $e');
     }
     return libraryChanged;
+  }
+
+  /// מריץ את [body] רק כשהשער מציע את [item], ומדווח לו אחרי הריצה.
+  Future<T?> _gated<T>(CompanionItem item, Future<T> Function() body) async {
+    final gate = _itemGate;
+    if (gate == null) return body();
+    if (!await gate.offers(item)) return null;
+    final result = await body();
+    await gate.settle(item);
+    return result;
+  }
+
+  Future<void> _ensureDictionary(
+    CompanionAssetStatusCallback? onStatus,
+    void Function(int received, int? total)? onDownloadProgress,
+    bool Function() cancelled,
+  ) async {
+    onStatus?.call('בודק מילון חיפוש', CompanionAssetPhase.checking);
+    final downloader = _dictionaryFactory();
+    try {
+      // ensureLatest מדווח 1.0 גם כשהמילון כבר מעודכן — לא מציגים "מוריד".
+      var announced = false;
+      await downloader.ensureLatest(
+        checkCancelled: () {
+          if (cancelled()) throw const PatchDownloadCancelled();
+        },
+        onWaitingForWifi: () => onStatus?.call(
+          CommonMessages.waitingForWifi,
+          CompanionAssetPhase.downloading,
+        ),
+        onProgress: (progress) {
+          if (progress >= 1.0) return;
+          if (!announced) {
+            announced = true;
+            onStatus?.call(
+              'מוריד מילון לחיפוש המקורב',
+              CompanionAssetPhase.downloading,
+            );
+          }
+          onDownloadProgress?.call((progress * 10000).round(), 10000);
+        },
+      );
+    } finally {
+      downloader.dispose();
+    }
+  }
+
+  Future<void> _ensureBiographies(
+    CompanionAssetStatusCallback? onStatus,
+    bool Function() cancelled,
+  ) async {
+    onStatus?.call('בודק נתוני ביוגרפיות', CompanionAssetPhase.checking);
+    final biographies = _biographiesFactory();
+    try {
+      void checkCancelled() {
+        if (cancelled()) throw const PatchDownloadCancelled();
+      }
+
+      void onWaitingForWifi() => onStatus?.call(
+        CommonMessages.waitingForWifi,
+        CompanionAssetPhase.downloading,
+      );
+
+      await Future.wait<void>([
+        biographies
+            .ensureLatest(
+              checkCancelled: checkCancelled,
+              onWaitingForWifi: onWaitingForWifi,
+            )
+            .then<void>((_) {}),
+        biographies.refreshAuthorLinks(
+          checkCancelled: checkCancelled,
+          onWaitingForWifi: onWaitingForWifi,
+        ),
+      ]);
+    } finally {
+      biographies.dispose();
+    }
   }
 
   /// מוריד ל-[destPath] עם resume לפי [resumeIdentity], אימות SHA-256 וגודל,

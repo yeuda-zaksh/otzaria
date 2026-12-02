@@ -163,6 +163,12 @@ class BiographiesDownloader {
     return tag.isEmpty ? null : tag;
   }
 
+  /// [installedTag] כשהקובץ המקומי עצמו קיים, אחרת `null`.
+  Future<String?> usableInstalledTag() async =>
+      await File(await _destinationProvider()).exists()
+      ? installedTag()
+      : null;
+
   /// מוריד אל קובץ `.part` ומשנה שם אטומית, כדי שקובץ חלקי לא ייראה תקין.
   Future<void> _download(BiographiesRelease release, String dest) async {
     final response = await sendGetFollowingRedirects(

@@ -77,7 +77,8 @@ class LibraryUpdateState extends Equatable {
   final List<String> appliedReleaseTags;
 
   /// `true` מהרגע שהריצה מהכונן סיימה לקרוא ממנו ולא תקרא עוד — אפשר לנתק
-  /// את הכונן גם כשהעדכון עוד מוחל. תמיד `false` בעדכון מהרשת.
+  /// את הכונן גם כשהעדכון עוד מוחל. עם קבצים נלווים: אחרי שגם הם נקראו.
+  /// תמיד `false` בעדכון מהרשת.
   final bool sourceReleased;
 
   const LibraryUpdateState({

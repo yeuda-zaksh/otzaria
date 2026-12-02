@@ -193,6 +193,12 @@ class MagicDictionaryDownloader {
     return tag.isEmpty ? null : tag;
   }
 
+  /// [installedVersion] כשקובץ המילון עצמו קיים ושמיש, אחרת `null`.
+  Future<String?> usableInstalledVersion() async =>
+      await _fileIsUsable(await _destinationProvider())
+      ? installedVersion()
+      : null;
+
   // ── פנימי ──────────────────────────────────────────────────────────────
 
   /// מוריד את הנכס אל קובץ `.part` זמני, ואחרי אימות מעביר אותו לעותק
