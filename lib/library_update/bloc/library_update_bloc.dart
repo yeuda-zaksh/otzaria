@@ -108,6 +108,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
 
   // הקבצים הנלווים של הריצה האחרונה לא נבדקו כי המקור לא נקרא.
   bool _companionsUnreadable = false;
+  final List<String> _companionFailures = [];
 
   LibraryUpdateBloc({
     required this.repository,
@@ -802,6 +803,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     String? libraryTag,
   }) async {
     _companionsUnreadable = false;
+    _companionFailures.clear();
     final service = _source.companions;
     if (service == null) return false;
     try {
@@ -810,6 +812,9 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         isCancelled: () => _isStale(opId),
         onSourceUnreadable: () {
           if (!_isStale(opId)) _companionsUnreadable = true;
+        },
+        onItemFailed: (message) {
+          if (!_isStale(opId)) _companionFailures.add(message);
         },
         onStatus: (message, phase) {
           if (_isStale(opId)) return;
@@ -843,7 +848,8 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         },
       );
       final pending = _pendingCompleted;
-      if (pending != null && _companionsUnreadable) {
+      if (pending != null &&
+          (_companionsUnreadable || _companionFailures.isNotEmpty)) {
         _pendingCompleted = pending.copyWith(
           message: _withCompanionsWarning(pending.message),
         );
@@ -857,9 +863,12 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     }
   }
 
-  String _withCompanionsWarning(String message) => _companionsUnreadable
-      ? LibraryMessages.mirrorCompanionsUnreadable(message)
-      : message;
+  String _withCompanionsWarning(String message) => _companionFailures.fold(
+    _companionsUnreadable
+        ? LibraryMessages.mirrorCompanionsUnreadable(message)
+        : message,
+    LibraryMessages.withCompanionFailure,
+  );
 
   /// ההערות עוד נקראות מהכונן, לכן הן יורדות לפני השחרור.
   Future<void> _releaseSourceAfterCompanions(

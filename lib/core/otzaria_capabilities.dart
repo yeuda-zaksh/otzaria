@@ -36,6 +36,8 @@ class OtzariaCapabilities {
     'reportsQueueFormat': kReportsQueueFormat,
     'pluginInstallResults': PluginInstallResultsLog.formatVersion,
     'libraryUpdateFromMirror': LibraryMirror.formatVersion,
+    // הכונן יכול לעדכן את החיפוש הסמנטי המותקן; עדיין בלי התקנה ראשונה.
+    'semanticFromMirror': 1,
     // סדר ה-enum הוא סדר ההעדפה; בלי המקף הסוגר של התחילית.
     'semanticVectorFamilies': [
       for (final family in SemanticVectorsFamily.values)

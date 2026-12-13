@@ -24,7 +24,13 @@ typedef CompanionAssetStatusCallback = void Function(
   CompanionAssetPhase phase,
 );
 
-enum CompanionItem { catalog, dictionary, biographies, authorLinks }
+enum CompanionItem {
+  catalog,
+  dictionary,
+  biographies,
+  authorLinks,
+  semanticVectors,
+}
 
 /// מכריע לכל פריט אם [CompanionAssetsService] רשאי לגעת בו. בלי שער — כל
 /// פריט עובר את בדיקת הגרסה של המוריד שלו.
@@ -46,6 +52,24 @@ class CompanionSourceUnreadable implements Exception {
   String toString() => 'CompanionSourceUnreadable: $cause';
 }
 
+/// הפריט לא עודכן מסיבה שהמשתמש צריך לשמוע: [message] מוצגת בסוף הריצה.
+class CompanionItemFailed implements Exception {
+  const CompanionItemFailed(this.message, this.cause);
+
+  final String message;
+  final Object cause;
+
+  @override
+  String toString() => 'CompanionItemFailed: $cause';
+}
+
+/// עדכון וקטורי החיפוש הסמנטי מהכונן; מחכים לסיומו לפני שחרור הכונן.
+typedef CompanionSemanticVectorsRun = Future<void> Function({
+  CompanionAssetStatusCallback? onStatus,
+  void Function(int received, int? total)? onDownloadProgress,
+  required bool Function() isCancelled,
+});
+
 class CompanionAssetsService {
   static const Duration _downloadConnectTimeout = Duration(seconds: 20);
   static const Duration _downloadStallTimeout = Duration(seconds: 60);
@@ -58,6 +82,7 @@ class CompanionAssetsService {
   final VoidCallback _invalidateExternalBooksCache;
   final void Function(String? libraryTag)? _scheduleSemanticVectorsUpdate;
   final CompanionItemGate? _itemGate;
+  final CompanionSemanticVectorsRun? _semanticVectorsFromMirror;
 
   CompanionAssetsService({
     http.Client Function()? clientFactory,
@@ -68,6 +93,7 @@ class CompanionAssetsService {
     VoidCallback? invalidateExternalBooksCache,
     this._scheduleSemanticVectorsUpdate,
     this._itemGate,
+    this._semanticVectorsFromMirror,
   }) : _clientFactory = clientFactory ?? http.Client.new,
        _catalogRepository =
            catalogRepository ?? (() => ExternalCatalogRepository.instance),
@@ -85,18 +111,20 @@ class CompanionAssetsService {
            ));
 
   /// מעדכן את הפריטים הנלווים; `true` כשהקטלוג הותקן (נדרש ריענון ספרייה).
-  /// [onSourceUnreadable] נקרא כשהשער לא הצליח לקרוא את המקור.
+  /// [onSourceUnreadable] נקרא כשהשער לא הצליח לקרוא את המקור, ו-
+  /// [onItemFailed] עם ההודעה של פריט שנכשל ([CompanionItemFailed]).
   Future<bool> verifyAndUpdate({
     CompanionAssetStatusCallback? onStatus,
     void Function(int received, int? total)? onDownloadProgress,
     bool Function()? isCancelled,
     String? libraryReleaseTag,
     void Function()? onSourceUnreadable,
+    void Function(String message)? onItemFailed,
   }) async {
     bool cancelled() => isCancelled?.call() ?? false;
     var libraryChanged = false;
     Future<T?> gated<T>(CompanionItem item, Future<T> Function() body) =>
-        _gated(item, body, onSourceUnreadable);
+        _gated(item, body, onSourceUnreadable, onItemFailed);
 
     try {
       final updated = await gated(
@@ -138,6 +166,22 @@ class CompanionAssetsService {
       debugPrint('[CompanionAssets] author links update failed: $e');
     }
 
+    final semanticFromMirror = _semanticVectorsFromMirror;
+    if (semanticFromMirror != null && !cancelled()) {
+      try {
+        await gated(
+          CompanionItem.semanticVectors,
+          () => semanticFromMirror(
+            onStatus: onStatus,
+            onDownloadProgress: onDownloadProgress,
+            isCancelled: cancelled,
+          ),
+        );
+      } catch (e) {
+        debugPrint('[CompanionAssets] semantic vectors update failed: $e');
+      }
+    }
+
     // וקטורי החיפוש הסמנטי (~1.6GB) יורדים ברקע, מחוץ למד ההתקדמות של העדכון.
     try {
       _scheduleSemanticVectorsUpdate?.call(libraryReleaseTag);
@@ -152,11 +196,15 @@ class CompanionAssetsService {
     CompanionItem item,
     Future<T> Function() body,
     void Function()? onSourceUnreadable,
+    void Function(String message)? onItemFailed,
   ) async {
     final gate = _itemGate;
     if (gate == null) return body();
     try {
       if (!await gate.offers(item)) return null;
+      final result = await body();
+      await gate.settle(item);
+      return result;
     } on CompanionSourceUnreadable catch (e, stackTrace) {
       ErrorLogFile.appendInBackground(
         title: 'Companion source unreadable ($item)',
@@ -164,11 +212,15 @@ class CompanionAssetsService {
         stackTrace: stackTrace,
       );
       onSourceUnreadable?.call();
-      return null;
+    } on CompanionItemFailed catch (e, stackTrace) {
+      ErrorLogFile.appendInBackground(
+        title: 'Companion item failed ($item)',
+        error: e,
+        stackTrace: stackTrace,
+      );
+      onItemFailed?.call(e.message);
     }
-    final result = await body();
-    await gate.settle(item);
-    return result;
+    return null;
   }
 
   Future<void> _ensureDictionary(

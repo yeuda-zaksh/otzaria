@@ -7,6 +7,7 @@ import 'package:otzaria/library_update/services/github_rate_limit.dart';
 import 'package:otzaria/semantic_search/models/semantic_failure.dart';
 import 'package:otzaria/semantic_search/models/semantic_vectors_family.dart';
 import 'package:otzaria/semantic_search/models/semantic_vectors_release.dart';
+import 'package:path/path.dart' as p;
 
 /// מתי שרשרת deltas עדיפה על base: עד [maxSteps] צעדים, ובסך הורדה של עד
 /// [maxBaseSizeRatio] מה-base. מעבר לזה — ה-base.
@@ -405,6 +406,8 @@ class SemanticVectorsReleaseLocator {
     final name = entry['file'];
     final sha = entry['sha256'];
     if (name is! String || sha is! String) throw _malformed('file entry');
+    // השם נכנס לנתיב בתיקיית ההורדות; מראה יכול לשלוט בו.
+    if (!_isPlainFileName(name)) throw _malformed('file name $name');
     final asset = assets[name];
     if (asset == null) throw _malformed('asset $name missing from release');
     return SemanticVectorsFile(
@@ -415,6 +418,13 @@ class SemanticVectorsReleaseLocator {
       assetId: asset['id']?.toString() ?? '',
     );
   }
+
+  static bool _isPlainFileName(String name) =>
+      name.isNotEmpty &&
+      name != '.' &&
+      name != '..' &&
+      !name.contains(RegExp(r'[/\\:\x00]')) &&
+      p.basename(name) == name;
 
   static String? _assetSha256(Map<String, dynamic> asset) =>
       switch (asset['digest']) {
