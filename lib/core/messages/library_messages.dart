@@ -221,6 +221,15 @@ abstract class LibraryMessages {
   static String mirrorCompanionsUnreadable(String message) =>
       '$message — קריאת חלק מהקבצים הנלווים מהכונן נכשלה, ולכן הם לא נבדקו';
 
+  static const String mirrorSemanticVerifying =
+      'מאמת את נתוני החיפוש החכם שבכונן';
+
+  static const String mirrorSemanticInstalling =
+      'מתקין את נתוני החיפוש החכם מהכונן';
+
+  static const String mirrorSemanticIncompatible =
+      'הכונן לא תואם לגרסת אוצריא הזו';
+
   static const String mirrorReadingChangesNotes =
       'קורא מהכונן את פירוט השינויים';
 

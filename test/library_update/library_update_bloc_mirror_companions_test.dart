@@ -2,11 +2,14 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/core/messages/library_messages.dart';
+import 'package:otzaria/external_catalog/repository/external_catalog_repository.dart';
 import 'package:otzaria/library_update/bloc/library_update_bloc.dart';
 import 'package:otzaria/library_update/mirror/library_mirror.dart';
 import 'package:otzaria/library_update/repository/library_update_repository.dart';
 import 'package:otzaria/library_update/repository/library_update_source.dart';
 import 'package:otzaria/library_update/services/companion_assets_service.dart';
+import 'package:otzaria/search/magic_dictionary_downloader.dart';
+import 'package:otzaria/tools/biographies/data/biographies_downloader.dart';
 import 'package:seforim_library_updater/seforim_library_updater.dart';
 
 final _mirror = LibraryMirror.parse('mirror-root', {
@@ -112,6 +115,50 @@ class _GatedCompanions extends CompanionAssetsService {
   }
 }
 
+/// נלווים שאינם עושים דבר, כדי שרק עדכון הוקטורים יפעל בשירות האמיתי.
+class _QuietCatalog extends ExternalCatalogRepository {
+  @override
+  Future<bool> databaseExists() async => true;
+
+  @override
+  Future<bool> updateDatabaseIfNeeded({
+    void Function()? onUpdateAvailable,
+    bool Function()? isCancelled,
+    void Function(int received, int? total)? onDownloadProgress,
+    void Function(double)? onExtractionProgress,
+    void Function()? onWaitingForWifi,
+  }) async => false;
+}
+
+class _QuietDictionary extends MagicDictionaryDownloader {
+  _QuietDictionary() : super(destinationProvider: () async => 'unused');
+
+  @override
+  Future<bool> ensureLatest({
+    void Function(double progress)? onProgress,
+    bool force = false,
+    void Function()? checkCancelled,
+    void Function()? onWaitingForWifi,
+  }) async => false;
+}
+
+class _QuietBiographies extends BiographiesDownloader {
+  _QuietBiographies() : super(destinationProvider: () async => 'unused');
+
+  @override
+  Future<bool> ensureLatest({
+    bool force = false,
+    void Function()? checkCancelled,
+    void Function()? onWaitingForWifi,
+  }) async => false;
+
+  @override
+  Future<void> refreshAuthorLinks({
+    void Function()? checkCancelled,
+    void Function()? onWaitingForWifi,
+  }) async {}
+}
+
 void main() {
   final nonePlan = LibraryUpdatePlan.none(localVersion: 3, targetVersion: 3);
   final deltaPlan = LibraryUpdatePlan.delta(
@@ -193,6 +240,65 @@ void main() {
           .every((s) => s.status != LibraryUpdateStatus.idle),
       isTrue,
     );
+  });
+
+  test('עדכון החיפוש הסמנטי מהכונן: הכונן משוחרר רק אחרי שהסתיים', () async {
+    final proceed = Completer<void>();
+    final started = Completer<void>();
+    late LibraryUpdateBloc bloc;
+    bool? releasedWhileRunning;
+    var finished = false;
+    final companions = CompanionAssetsService(
+      catalogRepository: _QuietCatalog.new,
+      dictionaryFactory: _QuietDictionary.new,
+      biographiesFactory: _QuietBiographies.new,
+      invalidateExternalBooksCache: () {},
+      semanticVectorsFromMirror:
+          ({
+            CompanionAssetStatusCallback? onStatus,
+            void Function(int received, int? total)? onDownloadProgress,
+            required bool Function() isCancelled,
+          }) async {
+            started.complete();
+            onStatus?.call(
+              LibraryMessages.mirrorSemanticInstalling,
+              CompanionAssetPhase.applying,
+            );
+            await Future<void>.delayed(const Duration(milliseconds: 60));
+            releasedWhileRunning = bloc.state.sourceReleased;
+            await proceed.future;
+            finished = true;
+          },
+    );
+    bloc = build(
+      LibraryUpdateSource(
+        library: _ReleasingService(deltaPlan),
+        companions: companions,
+        fromNetwork: false,
+      ),
+    );
+    addTearDown(bloc.close);
+    final states = <LibraryUpdateState>[];
+    final subscription = bloc.stream.listen(states.add);
+    addTearDown(subscription.cancel);
+
+    final done = until(bloc, LibraryUpdateStatus.completed);
+    await startMirror(bloc);
+    await started.future.timeout(const Duration(seconds: 5));
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(releasedWhileRunning, isFalse);
+    expect(finished, isFalse);
+    expect(states.any((s) => s.sourceReleased), isFalse);
+    expect(
+      states.any((s) => s.message == LibraryMessages.mirrorSemanticInstalling),
+      isTrue,
+    );
+
+    proceed.complete();
+    final completed = await done;
+
+    expect(finished, isTrue);
+    expect(completed.sourceReleased, isTrue);
   });
 
   test('בלי שינוי בספרייה: משוחרר אחרי הנלווים, לפני up-to-date', () async {

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:http/http.dart' as http;
+import 'package:otzaria/library_update/mirror/library_mirror.dart';
 import 'package:otzaria/search/search_engine_gateway.dart';
 import 'package:otzaria/search_feedback/search_feedback_api.dart';
 import 'package:otzaria/semantic_search/engine/semantic_engine_backend.dart';
@@ -568,6 +570,8 @@ SemanticSearchRepository buildRepository({
   Future<String> Function(SemanticVectorsFamily family)? identityLoader,
   String? Function()? onnxRuntimePath,
   Future<String> Function()? indexStamp,
+  SemanticVectorsReleaseLocator Function(http.Client client)? mirrorLocator,
+  SemanticFileDownloader Function(LibraryMirror mirror)? mirrorDownload,
 }) {
   return SemanticSearchRepository(
     backend: backend ?? FakeBackend(),
@@ -588,6 +592,8 @@ SemanticSearchRepository buildRepository({
     modelReleases: modelReleases ?? testModelReleases,
     busyRetryDelay: busyRetryDelay,
     indexStamp: indexStamp ?? () async => 'index',
+    mirrorLocator: mirrorLocator,
+    mirrorDownload: mirrorDownload,
   );
 }
 

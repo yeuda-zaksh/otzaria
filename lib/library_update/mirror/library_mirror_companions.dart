@@ -10,6 +10,7 @@ import 'package:otzaria/tools/biographies/data/biographies_downloader.dart';
 
 import 'library_mirror.dart';
 import 'mirror_companion_delivery_store.dart';
+import 'mirror_semantic_vectors.dart';
 
 /// סימון הגרסה של פריט נלווה במראה: ה-digest של הנכס, ובהיעדרו תג ה-release.
 class CompanionMarker {
@@ -114,6 +115,10 @@ class MirrorCompanionGate implements CompanionItemGate {
       throw CompanionSourceUnreadable(e);
     } on FileSystemException catch (e) {
       throw CompanionSourceUnreadable(e);
+    } on CompanionSourceUnreadable {
+      rethrow;
+    } on CompanionSourceIncompatible {
+      rethrow;
     } on TypeError catch (e) {
       debugPrint('[MirrorCompanions] $item is malformed on the drive: $e');
       return null;
@@ -133,7 +138,7 @@ class MirrorCompanionGate implements CompanionItemGate {
 }
 
 /// השירות לריצת עדכון מהמראה: כל בקשה עוברת ב-[client] מאחורי
-/// [MirrorCompanionGate]. וקטורי החיפוש הסמנטי יורדים מהרשת ואינם כלולים.
+/// [MirrorCompanionGate]. וקטורי החיפוש הסמנטי רק מתעדכנים, דרך [semanticVectors].
 CompanionAssetsService libraryMirrorCompanionAssets(
   http.Client client, {
   MirrorCompanionDeliveryStore? deliveries,
@@ -141,6 +146,7 @@ CompanionAssetsService libraryMirrorCompanionAssets(
   MagicDictionaryDownloader Function(http.Client client)? dictionaryFactory,
   BiographiesDownloader Function(http.Client client)? biographiesFactory,
   VoidCallback? invalidateExternalBooksCache,
+  MirrorSemanticVectors? semanticVectors,
 }) {
   final catalog =
       catalogRepository?.call(client) ??
@@ -161,9 +167,19 @@ CompanionAssetsService libraryMirrorCompanionAssets(
     dictionaryFactory: dictionary,
     biographiesFactory: biographies,
     invalidateExternalBooksCache: invalidateExternalBooksCache,
+    semanticVectorsFromMirror: semanticVectors?.update,
     itemGate: MirrorCompanionGate(
       deliveries: deliveries ?? MirrorCompanionDeliveryStore(),
       probes: {
+        if (semanticVectors != null)
+          CompanionItem.semanticVectors: MirrorCompanionProbe(
+            onMirror: () async {
+              final marker = await semanticVectors.onMirror();
+              if (marker == null) throw const _AbsentOnMirror();
+              return CompanionMarker(tag: marker.tag, digest: marker.digest);
+            },
+            installed: semanticVectors.installed,
+          ),
         CompanionItem.dictionary: MirrorCompanionProbe(
           onMirror: () async {
             final downloader = dictionary();

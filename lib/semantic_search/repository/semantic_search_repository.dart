@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert' show jsonDecode;
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' show min;
@@ -12,6 +13,9 @@ import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:http/http.dart' as http;
 import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/data/data_providers/tantivy_data_provider.dart';
+import 'package:otzaria/core/messages/library_messages.dart';
+import 'package:otzaria/library_update/mirror/library_mirror.dart';
+import 'package:otzaria/library_update/mirror/library_mirror_http_client.dart';
 import 'package:otzaria/library_update/services/companion_assets_service.dart';
 import 'package:otzaria/library_update/services/github_rate_limit.dart';
 import 'package:otzaria/search/search_engine_gateway.dart'
@@ -31,6 +35,7 @@ import 'package:otzaria/semantic_search/models/semantic_vectors_release.dart';
 import 'package:otzaria/semantic_search/onnx_runtime_locator.dart';
 import 'package:otzaria/semantic_search/repository/semantic_data_ownership.dart';
 import 'package:otzaria/semantic_search/repository/semantic_download_client.dart';
+import 'package:otzaria/semantic_search/repository/semantic_drive_files.dart';
 import 'package:otzaria/semantic_search/repository/semantic_catalog_store.dart';
 import 'package:otzaria/semantic_search/models/semantic_model_catalog.dart';
 import 'package:otzaria/semantic_search/repository/semantic_platform_support.dart';
@@ -96,8 +101,15 @@ class SemanticSearchRepository {
     Map<SemanticQuantization, SemanticModelRelease?>? modelReleases,
     Future<String> Function()? indexStamp,
     SemanticCatalogClient? catalogClient,
+    SemanticVectorsReleaseLocator Function(http.Client client)? mirrorLocator,
+    SemanticFileDownloader Function(LibraryMirror mirror)? mirrorDownload,
     this._busyRetryDelay = const Duration(minutes: 2),
-  }) : _catalogClient =
+  }) : _mirrorLocator =
+           mirrorLocator ??
+           ((client) =>
+               SemanticVectorsReleaseLocator(clientFactory: () => client)),
+       _mirrorDownload = mirrorDownload ?? _defaultMirrorDownload,
+       _catalogClient =
            catalogClient ??
            (backend == null && modelReleases == null && identityLoader == null
                ? SemanticCatalogClient()
@@ -143,6 +155,9 @@ class SemanticSearchRepository {
   final Future<String> Function(SemanticVectorsFamily family) _identityLoader;
   final SemanticVectorsReleaseLocator _locator;
   final SemanticFileDownloader _download;
+  final SemanticVectorsReleaseLocator Function(http.Client client)
+  _mirrorLocator;
+  final SemanticFileDownloader Function(LibraryMirror mirror) _mirrorDownload;
   final Future<int?> Function() _libraryVersion;
   final String? Function() _onnxRuntimePath;
   final bool Function() _isPlatformSupported;
@@ -1742,6 +1757,387 @@ class SemanticSearchRepository {
     }
   }
 
+  // ── עדכון מכונן המראה ─────────────────────────────────────────────────
+
+  static SemanticFileDownloader _defaultMirrorDownload(LibraryMirror mirror) =>
+      CompanionAssetsService(
+        clientFactory: () => LibraryMirrorHttpClient(mirror),
+      ).downloadVerifiedFile;
+
+  /// הסט המותקן שמותר לעדכן מהכונן, או `null`. מהכונן רק מעדכנים התקנה
+  /// קיימת שהמשתמש הפעיל; התקנה ראשונה נשארת בהורדה מהרשת.
+  Future<_MirrorTarget?> _mirrorUpdateTarget() async {
+    if (!_isPlatformSupported() ||
+        !_settings.dataEnabled ||
+        _settings.downloadPaused ||
+        _moveInProgress ||
+        _removingData ||
+        !_isConsentGranted() ||
+        _onnxRuntimePath() == null ||
+        (await _safeStatus()).state == SemanticBackendState.notInBuild) {
+      return null;
+    }
+    final paths = await _paths();
+    final SemanticVectorsSummary installed;
+    try {
+      installed = await _backend.vectorsInfo(paths.vectorsDirectory);
+    } on SemanticFailure {
+      return null;
+    }
+    if (!await _isRoutineUpdate(installed)) return null;
+    final family = await _installedFamily(installed);
+    final identity = await _loadIdentity(family);
+    return (
+      paths: paths,
+      installed: installed,
+      candidate: (
+        family: family,
+        modelFamilyId: identity.familyId,
+        chunkingIdentity: identity.chunkingIdentity,
+      ),
+    );
+  }
+
+  /// release הוקטורים של הספרייה הנוכחית בכונן, או `null`. זורק
+  /// [CompanionSourceUnreadable] או [CompanionSourceIncompatible].
+  Future<SemanticVectorsRelease?> _findMirrorVectors(
+    LibraryMirror mirror,
+    _MirrorTarget target,
+  ) async {
+    final version = await _libraryVersion();
+    if (version == null) return null;
+    final client = LibraryMirrorHttpClient(mirror);
+    try {
+      final release = await _mirrorLocator(
+        client,
+      ).findForLibraryVersion(version, candidates: [target.candidate]);
+      if (release == null) {
+        if (await _hasUnrecognizedMirrorVectors(client, version)) {
+          throw const CompanionSourceIncompatible(
+            'vectors under an unknown release prefix',
+          );
+        }
+        return null;
+      }
+      return release.releaseTag == _settings.skippedVectorsRelease
+          ? null
+          : release;
+    } on SemanticFailure catch (failure) {
+      throw switch (failure.kind) {
+        SemanticFailureKind.artifactIncompatible => CompanionSourceIncompatible(
+          failure.message,
+        ),
+        SemanticFailureKind.releaseMalformed ||
+        SemanticFailureKind.artifactNotPublished ||
+        SemanticFailureKind.releaseUnverified ||
+        SemanticFailureKind.unsupportedRelease => CompanionSourceUnreadable(
+          failure,
+        ),
+        _ => failure,
+      };
+    } on LibraryMirrorException catch (error) {
+      throw CompanionSourceUnreadable(error);
+    } on FileSystemException catch (error) {
+      throw CompanionSourceUnreadable(error);
+    } on http.ClientException catch (error) {
+      throw CompanionSourceUnreadable(error);
+    } finally {
+      client.close();
+    }
+  }
+
+  /// בכונן יש סט וקטורים של הספרייה הנוכחית, אבל בתחילית שהגרסה הזו אינה
+  /// מכירה: הכונן הוכן לקטלוג מודלים אחר.
+  Future<bool> _hasUnrecognizedMirrorVectors(
+    http.Client client,
+    int version,
+  ) async {
+    final response = await client.get(
+      Uri.parse(
+        '${SemanticVectorsReleaseLocator.defaultApiBase}/releases?per_page=100',
+      ),
+    );
+    if (response.statusCode != 200) return false;
+    final Object? releases;
+    try {
+      releases = jsonDecode(response.body);
+    } on FormatException {
+      return false;
+    }
+    if (releases is! List) return false;
+    final tag = SemanticVectorsReleaseLocator.libraryTagFor(releases, version);
+    if (tag == null) return false;
+    return unrecognizedVectorsTag(releases, tag, [
+          for (final family in [
+            ...SemanticVectorsFamily.values,
+            for (final profile
+                in _catalog?.profiles ?? <SemanticCatalogProfile>[])
+              profile.family,
+          ]) ...[family.releaseTagPrefix, ?family.deltaReleaseTagPrefix],
+        ]) !=
+        null;
+  }
+
+  /// הסימון של סט הוקטורים שבכונן, או `null` כשאין מה לעדכן ממנו.
+  Future<({String tag, String digest})?> mirrorVectorsMarker(
+    LibraryMirror mirror,
+  ) async {
+    final target = await _mirrorUpdateTarget();
+    if (target == null) return null;
+    final release = await _findMirrorVectors(mirror, target);
+    if (release == null) return null;
+    return (
+      tag: release.releaseTag,
+      digest: release.publishedManifestSha256 ?? release.releaseTag,
+    );
+  }
+
+  /// הסימון של הסט המותקן באותה צורה, או `null` כשאין סט תקין.
+  Future<String?> installedVectorsMarker() async {
+    final SemanticVectorsSummary installed;
+    try {
+      installed = await _backend.vectorsInfo(
+        (await _paths()).vectorsDirectory,
+      );
+    } on SemanticFailure {
+      return null;
+    }
+    if (!installed.present ||
+        _needsRepair ||
+        installed.libraryReleaseTag.isEmpty) {
+      return null;
+    }
+    final family = await _installedFamily(installed);
+    return '${family.releaseTagPrefix}${installed.libraryReleaseTag}';
+  }
+
+  /// מעדכן את הוקטורים המותקנים מהכונן ומחכה לסיום; התדירות ו"לא מקוון"
+  /// אינן חלות. כונן שנשלף או פגום נזרק כ-[CompanionSourceUnreadable].
+  Future<void> updateVectorsFromMirror({
+    required LibraryMirror mirror,
+    CompanionAssetStatusCallback? onStatus,
+    void Function(int received, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) {
+    if (_job != null) return Future.value();
+    _listenToConsent();
+    final job = _mirrorJobBody(mirror, onStatus, onProgress, isCancelled)
+        .whenComplete(() {
+          _job = null;
+          if (_updateRequested) scheduleVectorsUpdate();
+        });
+    return _job = job;
+  }
+
+  Future<void> _mirrorJobBody(
+    LibraryMirror mirror,
+    CompanionAssetStatusCallback? onStatus,
+    void Function(int received, int? total)? onProgress,
+    bool Function()? isCancelled,
+  ) async {
+    _jobCancel = SemanticCancelHandle();
+    void propagateCancel() {
+      if (isCancelled?.call() ?? false) _jobCancel.cancel();
+    }
+
+    propagateCancel();
+    final watchdog = Timer.periodic(
+      const Duration(milliseconds: 200),
+      (_) => propagateCancel(),
+    );
+    try {
+      await _performMirrorJob(mirror, onStatus, onProgress);
+    } on PatchDownloadCancelled {
+      // ביטול אינו כשל.
+    } on CompanionSourceUnreadable {
+      rethrow;
+    } on CompanionSourceIncompatible {
+      rethrow;
+    } catch (error, stackTrace) {
+      final failure = _failureOf(error);
+      if (failure.kind != SemanticFailureKind.cancelled) {
+        failureLog.record('mirror', failure, details: _failureDetails);
+        _log('mirror', error, stackTrace);
+      }
+    } finally {
+      watchdog.cancel();
+      _jobPhase = null;
+      _jobProgress = null;
+      _jobSteps = const [];
+      _jobTotalBytes = 0;
+      _jobModelBytes = 0;
+      _jobFromStaged = false;
+      await refresh();
+    }
+  }
+
+  Future<void> _performMirrorJob(
+    LibraryMirror mirror,
+    CompanionAssetStatusCallback? onStatus,
+    void Function(int received, int? total)? onProgress,
+  ) async {
+    final target = await _mirrorUpdateTarget();
+    if (target == null) return;
+    _vectors = target.installed;
+    final release = await _findMirrorVectors(mirror, target);
+    if (release == null ||
+        _isInstalledRelease(target.installed, release) ||
+        target.installed.libraryReleaseTag == release.libraryTag ||
+        _jobCancel.isCancelled) {
+      return;
+    }
+    final paths = target.paths;
+    final download = _reporting(_mirrorDownload(mirror), onProgress);
+    final model = await _missingModelFiles(paths, quantization);
+    _jobModelBytes = model.missing.fold(0, (sum, t) => sum + t.file.size);
+    _jobTotalBytes = _jobModelBytes + release.downloadSize;
+    _jobFromStaged = true;
+    _jobSteps = [
+      if (model.missing.isNotEmpty) SemanticDownloadItem.model,
+      SemanticDownloadItem.vectors,
+      SemanticDownloadItem.install,
+    ];
+    onStatus?.call(
+      LibraryMessages.mirrorSemanticVerifying,
+      CompanionAssetPhase.downloading,
+    );
+    if (model.missing.isNotEmpty) {
+      await _ensureModel(
+        paths,
+        await _loadIdentity(target.candidate.family),
+        model,
+        download: download,
+      );
+    }
+    if (_jobCancel.isCancelled) return;
+    if (release.files.length == 1) {
+      await _installFromMirrorFile(
+        mirror,
+        paths,
+        release,
+        onStatus,
+        onProgress,
+      );
+    } else {
+      onStatus?.call(
+        LibraryMessages.mirrorSemanticInstalling,
+        CompanionAssetPhase.applying,
+      );
+      await _installRelease(
+        paths,
+        release,
+        vectorsStart: _jobModelBytes,
+        download: download,
+      );
+    }
+    if (!_jobCancel.isCancelled) _compactIfNeeded();
+  }
+
+  /// [base] שמעביר גם ל-[report] את התקדמות כל קובץ.
+  static SemanticFileDownloader _reporting(
+    SemanticFileDownloader base,
+    void Function(int received, int? total)? report,
+  ) =>
+      ({
+        required String url,
+        required String destPath,
+        required String resumeIdentity,
+        int? expectedSize,
+        String? expectedSha256,
+        void Function(int received, int? total)? onProgress,
+        bool Function()? isCancelled,
+      }) => base(
+        url: url,
+        destPath: destPath,
+        resumeIdentity: resumeIdentity,
+        expectedSize: expectedSize,
+        expectedSha256: expectedSha256,
+        onProgress: (received, total) {
+          onProgress?.call(received, total);
+          report?.call(received, total);
+        },
+        isCancelled: isCancelled,
+      );
+
+  /// מתקין את ה-segment היחיד ישירות מהכונן, אחרי אימות הגודל וה-SHA-256
+  /// שלו: בלי העתקה, והסט המותקן נשאר שלם עד שההתקנה מצליחה.
+  Future<void> _installFromMirrorFile(
+    LibraryMirror mirror,
+    SemanticPaths paths,
+    SemanticVectorsRelease release,
+    CompanionAssetStatusCallback? onStatus,
+    void Function(int received, int? total)? onProgress,
+  ) async {
+    final file = release.files.single;
+    final File source;
+    try {
+      final entry = mirror.file(Uri.parse(file.downloadUrl));
+      if (entry == null) {
+        throw LibraryMirrorException(
+          LibraryMessages.mirrorFileUnavailable(file.name),
+        );
+      }
+      source = await mirror.readableFile(entry.path);
+      _reportProgress(
+        SemanticDownloadItem.vectors,
+        _jobModelBytes,
+        force: true,
+      );
+      final matches = await semanticFileMatches(
+        source.path,
+        size: file.size,
+        sha256: file.sha256,
+        isCancelled: () => _jobCancel.isCancelled,
+        onProgress: (read) {
+          _reportProgress(SemanticDownloadItem.vectors, _jobModelBytes + read);
+          onProgress?.call(read, file.size);
+        },
+      );
+      if (!matches) {
+        throw SemanticFailure(
+          SemanticFailureKind.checksumMismatch,
+          '${file.name} on the drive does not match its manifest',
+        );
+      }
+    } on LibraryMirrorException catch (error) {
+      throw CompanionSourceUnreadable(error);
+    } on FileSystemException catch (error) {
+      throw CompanionSourceUnreadable(error);
+    } on SemanticFailure catch (failure) {
+      if (failure.kind != SemanticFailureKind.checksumMismatch) rethrow;
+      throw CompanionSourceUnreadable(failure);
+    }
+    onProgress?.call(file.size, file.size);
+    if (_jobCancel.isCancelled) return;
+    onStatus?.call(
+      LibraryMessages.mirrorSemanticInstalling,
+      CompanionAssetPhase.applying,
+    );
+    await _stopCompaction();
+    if (_jobCancel.isCancelled) return;
+    await _ensureOwnedOrAbsent(paths.vectorsDirectory, allowEmpty: true);
+    final space = await _diskSpace(paths.vectorsDirectory);
+    if (space.freeBytes >= 0 &&
+        space.freeBytes < release.segmentUncompressedSize) {
+      throw SemanticFailure(
+        SemanticFailureKind.insufficientDiskSpace,
+        'needs ${release.segmentUncompressedSize} bytes, '
+        '${space.freeBytes} free',
+      );
+    }
+    try {
+      await _installStep(paths, release, source.path, _jobModelBytes);
+    } on SemanticFailure catch (failure) {
+      // כונן שנשלף באמצע ההתקנה אינו כשל של הסט; הסט הישן נשאר שלם.
+      if ((await source.stat()).type != FileSystemEntityType.file) {
+        throw CompanionSourceUnreadable(failure);
+      }
+      rethrow;
+    }
+    if (_jobCancel.isCancelled) return;
+    await _settings.setLastVectorsUpdate(DateTime.now());
+  }
+
   /// סט תקין של המודל והמשפחה הנוכחיים, שרק גרסת הספרייה שלו ישנה.
   Future<bool> _isRoutineUpdate(SemanticVectorsSummary installed) async =>
       installed.present &&
@@ -1991,8 +2387,9 @@ class SemanticSearchRepository {
   Future<void> _ensureModel(
     SemanticPaths paths,
     SemanticModelIdentity identity,
-    _ModelPlan model,
-  ) async {
+    _ModelPlan model, {
+    SemanticFileDownloader? download,
+  }) async {
     final release = model.release;
     final missing = model.missing;
     await _ensureOwnedOrAbsent(
@@ -2008,7 +2405,13 @@ class SemanticSearchRepository {
       final partial = '${target.dest}.part';
       final before = done;
       _reportProgress(SemanticDownloadItem.model, before, force: true);
-      await _fetchModelFile(release, target.file, partial, before);
+      await _fetchModelFile(
+        release,
+        target.file,
+        partial,
+        before,
+        download: download,
+      );
       done += target.file.size;
       if (target.file == release.identity) {
         await _checkPublishedIdentity(partial, identity);
@@ -2113,13 +2516,15 @@ class SemanticSearchRepository {
     SemanticModelRelease release,
     SemanticModelFile file,
     String partial,
-    int before,
-  ) async {
+    int before, {
+    SemanticFileDownloader? download,
+  }) async {
     void progress(int received, int? _) =>
         _reportProgress(SemanticDownloadItem.model, before + received);
     bool cancelled() => _jobCancel.isCancelled;
+    final fetch = download ?? _fetch;
     try {
-      await _fetch(
+      await fetch(
         url: release.urlOf(file),
         destPath: partial,
         resumeIdentity: file.sha256,
@@ -2137,7 +2542,7 @@ class SemanticSearchRepository {
     final zipped = file.zipped!;
     await CompanionAssetsService.discardDownload(partial);
     final archive = '${p.withoutExtension(partial)}.zip.part';
-    await _fetch(
+    await fetch(
       url: release.urlOf(zipped),
       destPath: archive,
       resumeIdentity: zipped.sha256,
@@ -2488,6 +2893,13 @@ class SemanticSearchRepository {
     debugPrint('[SemanticSearch] $step: $error\n$stackTrace');
   }
 }
+
+/// הסט המותקן שמעדכנים מהכונן, והמועמד היחיד שמחפשים לו release.
+typedef _MirrorTarget = ({
+  SemanticPaths paths,
+  SemanticVectorsSummary installed,
+  SemanticVectorsCandidate candidate,
+});
 
 /// תשובת הכיסוי האחרונה, והמצב של הסט והאינדקס שהיא נכונה להם.
 class _CoveredBooks {
