@@ -84,9 +84,8 @@ class MagicDictionaryDownloader {
     Future<String> Function()? destinationProvider,
     this._stallTimeout = const Duration(seconds: 60),
     this._aroundReplace,
-    Future<bool> Function()? mayInstall,
-  }) : _mayInstall = mayInstall,
-       _client = client ?? http.Client(),
+    this._mayInstall,
+  }) : _client = client ?? http.Client(),
        _ownsClient = client == null,
        _destinationProvider =
            destinationProvider ?? AppPaths.getMagicDictionaryPath;
@@ -148,7 +147,7 @@ class MagicDictionaryDownloader {
       }
       if (await _mayInstall?.call() == false) {
         await _discardStaged(dest);
-        return _fileIsUsable(dest);
+        return await _fileIsUsable(dest);
       }
       final aroundReplace = _aroundReplace;
       Future<void> install() => _installStaged(dest);

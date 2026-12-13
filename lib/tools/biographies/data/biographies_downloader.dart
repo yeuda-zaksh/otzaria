@@ -74,13 +74,12 @@ class BiographiesDownloader {
     http.Client? client,
     Future<String> Function()? destinationProvider,
     Future<ByteData> Function(String key)? loadAsset,
-    Future<bool> Function()? mayInstall,
+    this._mayInstall,
   }) : _client = client ?? http.Client(),
        _ownsClient = client == null,
        _destinationProvider =
            destinationProvider ?? AppPaths.getBiographiesPath,
-       _loadAsset = loadAsset ?? rootBundle.load,
-       _mayInstall = mayInstall;
+       _loadAsset = loadAsset ?? rootBundle.load;
 
   void dispose() {
     _disposed = true;

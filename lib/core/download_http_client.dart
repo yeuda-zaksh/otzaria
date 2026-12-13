@@ -9,7 +9,7 @@ abstract interface class LocalSourceClient {
   bool get isLocalSource;
 }
 
-bool isLocalSourceClient(http.Client? client) =>
+bool isLocalSourceClient(Object? client) =>
     client is LocalSourceClient && client.isLocalSource;
 
 /// לקוחות נפרדים נשארים בבעלות הקוראים; אין client גלובלי שנסגר בטעות.
