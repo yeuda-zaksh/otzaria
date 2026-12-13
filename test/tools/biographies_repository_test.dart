@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/tools/biographies/data/author_biography_links.dart';
@@ -60,6 +61,58 @@ void main() {
 
     await linksFile.writeAsString('{"version":1,"authors":{}}');
     expect(await repo.forCatalogAuthors(['מחבר א']), isEmpty);
+  });
+
+  group('a copy installed from a drive and the bundled copy', () {
+    final payload = samplePayload();
+    final id = (payload['entries'] as List).first['id'] as String;
+    String links(String author) => jsonEncode({
+      'version': 1,
+      'authors': {author: id},
+    });
+
+    Future<Set<String>> shown({
+      required String bundled,
+      required String? markerBundle,
+    }) async {
+      final dir = tempDir.path;
+      final sep = Platform.pathSeparator;
+      await File('$dir$sep${AuthorBiographyLinks.fileName}').writeAsString(
+        links('מהכונן'),
+      );
+      await File(
+        '$dir$sep${AuthorBiographyLinks.markerFileName}',
+      ).writeAsString(AuthorBiographyLinks.encodeMarker('v1', markerBundle));
+      final repo = BiographiesRepository(
+        updatedPathProvider: () async => updatedPath,
+        loadAsset: (key) async => ByteData.sublistView(
+          key == AuthorBiographyLinks.assetKey
+              ? utf8.encode(bundled)
+              : encodeBundle(payload),
+        ),
+      );
+      return (await repo.forCatalogAuthors(['מהכונן', 'מהחבילה'])).keys.toSet();
+    }
+
+    test(
+      'the bundle it was proven newer than: the drive copy is shown',
+      () async {
+        final bundled = links('מהחבילה');
+        final sha = sha256.convert(utf8.encode(bundled)).toString();
+
+        expect(await shown(bundled: bundled, markerBundle: sha), {'מהכונן'});
+      },
+    );
+
+    test(
+      'a bundle that changed since (app update): the bundle is shown',
+      () async {
+        expect(
+          await shown(bundled: links('מהחבילה'), markerBundle: 'a' * 64),
+          {'מהחבילה'},
+        );
+      },
+    );
   });
 
   test('an outdated read that fails cannot evict the new release', () async {

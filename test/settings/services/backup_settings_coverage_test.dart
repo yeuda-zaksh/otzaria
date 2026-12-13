@@ -281,10 +281,15 @@ void main() {
 
     test('כל מפתח שנשמר ב-box ואינו חסום מופיע בגיבוי', () async {
       for (final key in SettingsRepository.allKeys) {
-        // נתיב הגיבוי נשאר על תיקיית הבדיקה — דריסתו הייתה מפנה את הכתיבה
-        // לנתיב יחסי בשורש הפרויקט.
+        // נתיבי הגיבוי ומסדי הנתונים נכתבים בפועל; ערך יחסי היה כותב לשורש
+        // הפרויקט, ולכן הם נשארים בתיקיית הבדיקה.
         if (key == SettingsRepository.keyBackupPath) continue;
-        await box.put(key, 'value-of-$key');
+        await box.put(
+          key,
+          key == SettingsRepository.keyDatabasesPath
+              ? p.join(tempDir.path, 'databases')
+              : 'value-of-$key',
+        );
       }
 
       final settings = await backupSettingsSection();
