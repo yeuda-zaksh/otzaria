@@ -1,5 +1,4 @@
 import 'package:otzaria/core/download_http_client.dart';
-import 'package:otzaria/core/download_network_policy.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -67,7 +66,7 @@ class ExternalCatalogRepository {
     if (maxOutputBytes <= 0 || maxDownloadBytes <= 0) {
       throw ArgumentError('Catalog size limits must be positive');
     }
-    HttpClientRegistry.register(_httpClient.close);
+    if (httpClient == null) HttpClientRegistry.register(_httpClient.close);
   }
 
   /// מחזיר את נתיב קובץ ה-DB של הקטלוגים.
@@ -923,7 +922,8 @@ class ExternalCatalogRepository {
     bool Function()? isCancelled,
     void Function(int received, int? total)? onProgress,
     VoidCallback? onWaitingForWifi,
-  ) => DownloadNetworkPolicy.instance.runResumable(
+  ) => runDownload(
+    _httpClient,
     () =>
         PatchDownloader(
           decompress: (_) async => null,

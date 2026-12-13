@@ -3,14 +3,38 @@ import 'dart:async';
 import 'package:http/http.dart' as http;
 import 'package:otzaria/core/download_network_policy.dart';
 
+/// לקוח שעונה ממקור מקומי (כונן) ואינו פונה לרשת, ולכן מדיניות ההורדה
+/// (Wi-Fi בלבד וכד') אינה חלה עליו.
+abstract interface class LocalSourceClient {
+  bool get isLocalSource;
+}
+
+bool isLocalSourceClient(Object? client) =>
+    client is LocalSourceClient && client.isLocalSource;
+
 /// לקוחות נפרדים נשארים בבעלות הקוראים; אין client גלובלי שנסגר בטעות.
 http.Client createDownloadClient([http.Client? inner]) {
   final client = inner ?? http.Client();
   final policy = DownloadNetworkPolicy.instance;
-  return policy.isSupported
+  return policy.isSupported && !isLocalSourceClient(client)
       ? DownloadHttpClient(client, policy: policy)
       : client;
 }
+
+/// כמו [DownloadNetworkPolicy.runResumable], אבל מקור מקומי רץ ישר בלי
+/// להמתין ל-Wi-Fi.
+Future<T> runDownload<T>(
+  http.Client? client,
+  Future<T> Function() download, {
+  void Function()? checkCancelled,
+  void Function()? onWaiting,
+}) => isLocalSourceClient(client)
+    ? download()
+    : DownloadNetworkPolicy.instance.runResumable<T>(
+        download,
+        checkCancelled: checkCancelled,
+        onWaiting: onWaiting,
+      );
 
 /// אוכף גם בקשות חוזרות ומפסיק גוף פתוח כשהרשת כבר אינה מותרת.
 /// במעקב redirects אוטומטי נדרש client ייעודי שהקורא סוגר בסיום הבקשה.
