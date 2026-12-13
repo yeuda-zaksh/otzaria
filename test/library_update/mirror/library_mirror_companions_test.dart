@@ -1,19 +1,25 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:otzaria/core/download_http_client.dart';
+import 'package:otzaria/core/download_network_policy.dart';
+import 'package:otzaria/core/messages/common_messages.dart';
 import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/external_catalog/repository/external_catalog_repository.dart';
 import 'package:otzaria/library_update/mirror/library_mirror.dart';
 import 'package:otzaria/library_update/mirror/library_mirror_companions.dart';
 import 'package:otzaria/library_update/mirror/library_mirror_http_client.dart';
-import 'package:otzaria/library_update/mirror/mirror_companion_delivery_store.dart';
 import 'package:otzaria/library_update/services/companion_assets_service.dart';
 import 'package:otzaria/search/magic_dictionary_downloader.dart';
 import 'package:otzaria/tools/biographies/data/author_biography_links.dart';
 import 'package:otzaria/tools/biographies/data/biographies_downloader.dart';
+import 'package:otzaria/tools/biographies/repository/biographies_repository.dart';
 import 'package:path/path.dart' as p;
 import 'package:seforim_library_updater/seforim_library_updater.dart'
     show PatchDownloadCancelled;
@@ -33,11 +39,14 @@ class _NoNetwork extends HttpOverrides {
       throw StateError('בקשת רשת בריצת מראה');
 }
 
-class _RecordingClient extends http.BaseClient {
+class _RecordingClient extends http.BaseClient implements LocalSourceClient {
   _RecordingClient(this._inner);
 
   final http.Client _inner;
   final urls = <Uri>[];
+
+  @override
+  bool get isLocalSource => isLocalSourceClient(_inner);
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) {
@@ -46,12 +55,63 @@ class _RecordingClient extends http.BaseClient {
   }
 }
 
+/// לקוח רגיל, בלי סימון מקור מקומי.
+class _PlainClient extends http.BaseClient {
+  _PlainClient(this._inner);
+
+  final http.Client _inner;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _inner.send(request);
+}
+
+/// מחדיר תקלות בכונן: [hook] מחזיר תשובה במקום הכונן, או `null` להמשיך אליו.
+class _FaultyClient extends http.BaseClient implements LocalSourceClient {
+  _FaultyClient(this._inner, this.hook);
+
+  final http.Client _inner;
+  final Future<http.StreamedResponse>? Function(http.BaseRequest request) hook;
+
+  @override
+  bool get isLocalSource => true;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      hook(request) ?? _inner.send(request);
+}
+
+/// ביוגרפיות שההתקנה שלהן נכשלת אחרי שהשער הציע אותן.
+class _FailingBiographies extends BiographiesDownloader {
+  _FailingBiographies({
+    required super.client,
+    required super.destinationProvider,
+    required super.loadAsset,
+  });
+
+  @override
+  Future<bool> ensureLatest({
+    bool force = false,
+    void Function()? checkCancelled,
+    void Function()? onWaitingForWifi,
+  }) async => throw StateError('install failed');
+}
+
 /// הקטלוג נבדק דרך הלקוח שהוזרק אליו, בלי להוריד מסד אמיתי.
 class _CatalogProbe extends ExternalCatalogRepository {
-  _CatalogProbe(this.client) : super(httpClient: client);
+  _CatalogProbe(this.client, this.path, {this.version = 7})
+    : super(httpClient: client);
 
   final http.Client client;
+  final String path;
+  final int? version;
   final statuses = <int>[];
+
+  @override
+  String get databasePath => path;
+
+  @override
+  Future<int?> getCurrentDatabaseVersion() async => version;
 
   @override
   Future<bool> databaseExists() async => true;
@@ -119,6 +179,14 @@ class _Drive {
     _repositories[repository] = relative;
   }
 
+  /// מוחק את קובץ הנכס שמאחורי [url], כמו כונן שנשלף אחרי בדיקת ה-releases.
+  void removeBacking(String url) =>
+      File(p.join(root.path, _files[url]!['path']! as String)).deleteSync();
+
+  File releasesFile(String repository) => File(
+    p.join(root.path, 'api', '${repository.replaceAll('/', '_')}.json'),
+  );
+
   LibraryMirror build() => LibraryMirror.parse(root.path, {
     'formatVersion': 1,
     'repositories': {
@@ -148,12 +216,25 @@ Map<String, Object?> _asset(
 
 String _hex(String digest) => digest.substring('sha256:'.length);
 
+List<int> _linksBytes(String id) => utf8.encode(
+  jsonEncode({
+    'version': 1,
+    'authors': {'אבן עזרא': id},
+  }),
+);
+
 void main() {
   late Directory work;
   late _Drive drive;
   late HttpOverrides? previousOverrides;
+  List<int>? bundleBiographies;
+  List<int>? bundleLinks;
+  int? catalogVersion;
 
   setUp(() {
+    bundleBiographies = null;
+    bundleLinks = null;
+    catalogVersion = 7;
     work = Directory.systemTemp.createTempSync('mirror_companions_work');
     drive = _Drive();
     previousOverrides = HttpOverrides.current;
@@ -171,18 +252,25 @@ void main() {
 
   String dictionaryPath() => p.join(work.path, 'lexical.db');
   String biographiesPath() => p.join(work.path, 'biographies-app.json.gz');
-  MirrorCompanionDeliveryStore deliveries() => MirrorCompanionDeliveryStore(
-    dataRootProvider: () async => p.join(work.path, 'data'),
-  );
+  File linksFile() => File(p.join(work.path, AuthorBiographyLinks.fileName));
 
   String? readFile(String path) {
     final file = File(path);
     return file.existsSync() ? file.readAsStringSync().trim() : null;
   }
 
-  void installDictionary(String marker, {String content = 'old'}) {
+  void installDictionary(String? marker, {String content = 'old'}) {
     File(dictionaryPath()).writeAsStringSync(content);
-    File('${dictionaryPath()}.version').writeAsStringSync(marker);
+    if (marker != null) {
+      File('${dictionaryPath()}.version').writeAsStringSync(marker);
+    }
+  }
+
+  void installBiographies(String? marker, {String content = 'old'}) {
+    File(biographiesPath()).writeAsStringSync(content);
+    if (marker != null) {
+      File('${biographiesPath()}.version').writeAsStringSync(marker);
+    }
   }
 
   String addDictionary() {
@@ -194,6 +282,28 @@ void main() {
     ]);
     return _hex(digest);
   }
+
+  /// הכונן מחזיק כמה releases, החדש ראשון; התוכן של כל אחד `lexical <tag>`.
+  Map<String, String> addDictionaryReleases(List<String> tags) {
+    final digests = <String, String>{};
+    final releases = <Map<String, Object?>>[];
+    for (final tag in tags) {
+      final bytes = utf8.encode('lexical $tag');
+      final url =
+          'https://github.com/Otzaria/SeforimMagicIndexer/releases/download/'
+          '$tag/$_dictionaryName';
+      final digest = drive.addFile(url, bytes);
+      digests[tag] = _hex(digest);
+      releases.add(
+        _release(tag, [_asset(_dictionaryName, url, bytes, digest)]),
+      );
+    }
+    drive.addReleases('Otzaria/SeforimMagicIndexer', releases);
+    return digests;
+  }
+
+  void addLinks({String id = 'b1'}) =>
+      drive.addFile(AuthorBiographyLinks.downloadUrl, _linksBytes(id));
 
   void addBiographies({bool links = true}) {
     final digest = drive.addFile(_biographiesUrl, biographiesBytes);
@@ -207,16 +317,29 @@ void main() {
         ),
       ]),
     ]);
-    if (!links) return;
-    drive.addFile(
-      AuthorBiographyLinks.downloadUrl,
-      utf8.encode(
-        jsonEncode({
-          'version': 1,
-          'authors': {'אבן עזרא': 'b1'},
-        }),
-      ),
-    );
+    if (links) addLinks();
+  }
+
+  /// כמו [addDictionaryReleases]: התוכן של כל release הוא `bio <tag>`.
+  Map<String, String> addBiographiesReleases(List<String> tags) {
+    final digests = <String, String>{};
+    final releases = <Map<String, Object?>>[];
+    for (final tag in tags) {
+      final bytes = utf8.encode('bio $tag');
+      final url =
+          'https://github.com/Otzaria/toldot-gedolei-yisrael/releases/'
+          'download/$tag/biographies-app.json.gz';
+      final digest = drive.addFile(url, bytes);
+      digests[tag] = _hex(digest);
+      releases.add(
+        _release(tag, [
+          _asset('biographies-app.json.gz', url, bytes, digest),
+        ]),
+      );
+    }
+    drive.addReleases('Otzaria/toldot-gedolei-yisrael', releases);
+    addLinks();
+    return digests;
   }
 
   void addCatalog() =>
@@ -225,27 +348,54 @@ void main() {
   late _RecordingClient client;
   late _CatalogProbe catalog;
 
+  /// הנכסים שארוזים באפליקציה, לפי [bundleBiographies] ו-[bundleLinks].
+  Future<ByteData> loadAsset(String key) async {
+    final bytes = switch (key) {
+      BiographiesRepository.bundledAssetKey => bundleBiographies,
+      AuthorBiographyLinks.assetKey => bundleLinks,
+      _ => null,
+    };
+    if (bytes == null) throw StateError('no asset $key');
+    return ByteData.sublistView(Uint8List.fromList(bytes));
+  }
+
   CompanionAssetsService service({
     MagicDictionaryDownloader Function(http.Client client)? dictionary,
+    BiographiesDownloader Function(http.Client client)? biographies,
+    http.Client Function(http.Client drive)? wrap,
+    Duration readTimeout = const Duration(seconds: 60),
   }) {
-    client = _RecordingClient(LibraryMirrorHttpClient(drive.build()));
+    final mirror = LibraryMirrorHttpClient(drive.build());
+    client = _RecordingClient(wrap?.call(mirror) ?? mirror);
     return libraryMirrorCompanionAssets(
       client,
-      deliveries: deliveries(),
-      catalogRepository: (c) => catalog = _CatalogProbe(c),
+      readTimeout: readTimeout,
+      catalogRepository: (c) => catalog = _CatalogProbe(
+        c,
+        p.join(work.path, 'catalog.db'),
+        version: catalogVersion,
+      ),
       dictionaryFactory:
           dictionary ??
           (c) => MagicDictionaryDownloader(
             client: c,
             destinationProvider: () async => dictionaryPath(),
           ),
-      biographiesFactory: (c) => BiographiesDownloader(
-        client: c,
-        destinationProvider: () async => biographiesPath(),
-      ),
+      biographiesFactory:
+          biographies ??
+          (c) => BiographiesDownloader(
+            client: c,
+            destinationProvider: () async => biographiesPath(),
+            loadAsset: loadAsset,
+          ),
       invalidateExternalBooksCache: () {},
     );
   }
+
+  bool downloadedDictionary() =>
+      client.urls.any((u) => u.path.endsWith('/$_dictionaryName'));
+  bool downloadedBiographies() =>
+      client.urls.any((u) => u.path.endsWith('/biographies-app.json.gz'));
 
   group('כל הנלווים דרך המראה', () {
     test('מותקנים מהכונן, ושום בקשה אינה מגיעה לרשת', () async {
@@ -261,10 +411,7 @@ void main() {
       expect(readFile('${dictionaryPath()}.version'), dictionary);
       expect(readFile(biographiesPath()), 'biographies bundle');
       expect(readFile('${biographiesPath()}.version'), 'v1');
-      expect(
-        File(p.join(work.path, AuthorBiographyLinks.fileName)).existsSync(),
-        isTrue,
-      );
+      expect(linksFile().existsSync(), isTrue);
       expect(catalog.statuses, [200]);
       expect(
         client.urls.every(
@@ -273,11 +420,6 @@ void main() {
         isTrue,
         reason: client.urls.join('\n'),
       );
-      final store = deliveries();
-      expect(await store.read(CompanionItem.dictionary), [dictionary]);
-      expect(await store.read(CompanionItem.biographies), ['v1']);
-      expect(await store.read(CompanionItem.authorLinks), hasLength(1));
-      expect(await store.read(CompanionItem.catalog), isEmpty);
     });
 
     test('כונן בלי הפריטים: מדלגים בשקט ולא נוגעים בהתקנה', () async {
@@ -291,84 +433,261 @@ void main() {
     });
   });
 
-  group('שער המראה על המילון', () {
-    bool downloaded() => client.urls.any((u) => u.toString() == _dictionaryUrl);
-
+  group('המילון: מוצע רק כשחסר או כשהכונן חדש יותר באופן מוכח', () {
     test('סימון שווה ל-digest של המראה: בלי הורדה', () async {
       final dictionary = addDictionary();
       installDictionary(dictionary);
 
       await service().verifyAndUpdate();
 
-      expect(downloaded(), isFalse);
+      expect(downloadedDictionary(), isFalse);
       expect(readFile(dictionaryPath()), 'old');
     });
 
     test('הרצה שנייה אחרי התקנה מהכונן אינה מורידה שוב', () async {
       addDictionary();
       await service().verifyAndUpdate();
-      expect(downloaded(), isTrue);
+      expect(downloadedDictionary(), isTrue);
 
       await service().verifyAndUpdate();
-      expect(downloaded(), isFalse);
+      expect(downloadedDictionary(), isFalse);
     });
 
-    test('ישן ממה שבכונן ולא נמסר: מוחלף וההחלפה נרשמת', () async {
+    test('תג מותקן ישן מהכונן: מוחלף', () async {
       final dictionary = addDictionary();
-      installDictionary('older-digest');
+      installDictionary('v0.9');
 
       await service().verifyAndUpdate();
 
       expect(readFile(dictionaryPath()), 'lexical database');
       expect(readFile('${dictionaryPath()}.version'), dictionary);
-      expect(await deliveries().read(CompanionItem.dictionary), [dictionary]);
     });
 
-    test(
-      'סימון שווה למראה נרשם כנמסר, וקידום מהרשת לא מציע אותו שוב',
-      () async {
-        final dictionary = addDictionary();
-        installDictionary(dictionary);
-
-        await service().verifyAndUpdate();
-        expect(await deliveries().read(CompanionItem.dictionary), [dictionary]);
-
-        installDictionary('newer-digest-from-network', content: 'newer');
-        await service().verifyAndUpdate();
-
-        expect(downloaded(), isFalse);
-        expect(readFile(dictionaryPath()), 'newer');
-        expect(
-          readFile('${dictionaryPath()}.version'),
-          'newer-digest-from-network',
-        );
-      },
-    );
-
-    test('כונן ישן אחרי כונן חדש שנמסר: לא יורד אחורה', () async {
-      final older = addDictionary();
-      await deliveries().record(CompanionItem.dictionary, older);
-      await deliveries().record(CompanionItem.dictionary, 'newer-drive-digest');
-      installDictionary('newer-drive-digest', content: 'newer');
+    test('תג מותקן חדש מהכונן: לא יורד אחורה', () async {
+      addDictionary();
+      installDictionary('v2', content: 'newer');
 
       await service().verifyAndUpdate();
 
-      expect(downloaded(), isFalse);
+      expect(downloadedDictionary(), isFalse);
       expect(readFile(dictionaryPath()), 'newer');
-      expect(readFile('${dictionaryPath()}.version'), 'newer-drive-digest');
+      expect(readFile('${dictionaryPath()}.version'), 'v2');
     });
 
-    test('כשל בקריאת הכונן מדווח ואינו נחשב כפריט שחסר בכונן', () async {
+    test('מכשיר חדש וכונן ישן: digest לא מוכר אינו נדרס', () async {
+      addDictionary();
+      installDictionary('newer-network-digest', content: 'newer');
+
+      await service().verifyAndUpdate();
+
+      expect(downloadedDictionary(), isFalse);
+      expect(readFile(dictionaryPath()), 'newer');
+      expect(readFile('${dictionaryPath()}.version'), 'newer-network-digest');
+    });
+
+    test('תג שאינו נקודתי-מספרי: הסדר אינו מוכח ולא נוגעים', () async {
+      addDictionary();
+      installDictionary('nightly', content: 'mine');
+
+      await service().verifyAndUpdate();
+
+      expect(downloadedDictionary(), isFalse);
+      expect(readFile(dictionaryPath()), 'mine');
+    });
+
+    test('digest של release ישן בכונן: מתעדכן ל-release האחרון', () async {
+      final digests = addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary(digests['v0.3.1'], content: 'lexical v0.3.1');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'lexical v0.4.1');
+      expect(readFile('${dictionaryPath()}.version'), digests['v0.4.1']);
+    });
+
+    test('digest של ה-release האחרון: בלי הורדה', () async {
+      final digests = addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary(digests['v0.4.1'], content: 'lexical v0.4.1');
+
+      await service().verifyAndUpdate();
+
+      expect(downloadedDictionary(), isFalse);
+    });
+
+    test('קובץ תקין בלי .version ותוכן לא מוכר: אינו נדרס', () async {
+      addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary(null, content: 'mine');
+
+      await service().verifyAndUpdate();
+
+      expect(downloadedDictionary(), isFalse);
+      expect(readFile(dictionaryPath()), 'mine');
+      expect(File('${dictionaryPath()}.version').existsSync(), isFalse);
+    });
+
+    test('בלי .version ותוכן של release ישן בכונן: מתעדכן', () async {
+      final digests = addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary(null, content: 'lexical v0.3.1');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'lexical v0.4.1');
+      expect(readFile('${dictionaryPath()}.version'), digests['v0.4.1']);
+    });
+
+    test('בלי .version ותוכן של ה-release האחרון: בלי הורדה', () async {
+      addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary(null, content: 'lexical v0.4.1');
+
+      await service().verifyAndUpdate();
+
+      expect(downloadedDictionary(), isFalse);
+    });
+
+    test('נמחק לגמרי: חוזר', () async {
+      final dictionary = addDictionary();
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'lexical database');
+      expect(readFile('${dictionaryPath()}.version'), dictionary);
+    });
+
+    test('קובץ ריק נחשב חסר גם עם סימון חדש', () async {
+      addDictionary();
+      installDictionary('v2', content: '');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'lexical database');
+    });
+
+    test('התקנה שנקטעה (סימון בלי קובץ) חוזרת להצעה', () async {
+      final dictionary = addDictionary();
+      File('${dictionaryPath()}.version').writeAsStringSync(dictionary);
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'lexical database');
+    });
+
+    test('תג זהה עם תוכן שונה: אינו מוצע (מכוון)', () async {
+      addDictionary();
+      installDictionary('v1', content: 'same');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'same');
+    });
+  });
+
+  group('הביוגרפיות וקישורי המחברים', () {
+    test('קישורי מחברים שאינם בכונן: הביוגרפיות מותקנות בלי שגיאה', () async {
+      addBiographies(links: false);
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(biographiesPath()), 'biographies bundle');
+      expect(linksFile().existsSync(), isFalse);
+    });
+
+    test('ביוגרפיות חדשות מהכונן: הקובץ והקישורים שלו לא נוגעים', () async {
+      addBiographies();
+      installBiographies('v9', content: 'newer');
+      linksFile().writeAsBytesSync(_linksBytes('b2'));
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(biographiesPath()), 'newer');
+      expect(linksFile().readAsBytesSync(), _linksBytes('b2'));
+    });
+
+    test('ביוגרפיות בלי .version ותוכן לא מוכר (עותק פרופיל)', () async {
+      addBiographiesReleases(['v0.6.0', 'v0.3.1']);
+      installBiographies(null, content: 'profile copy');
+      linksFile().writeAsBytesSync(_linksBytes('b2'));
+
+      await service().verifyAndUpdate();
+
+      expect(downloadedBiographies(), isFalse);
+      expect(readFile(biographiesPath()), 'profile copy');
+      expect(File('${biographiesPath()}.version').existsSync(), isFalse);
+      expect(linksFile().readAsBytesSync(), _linksBytes('b2'));
+    });
+
+    test('בלי .version ותוכן של release ישן: מתעדכנות עם הקישורים', () async {
+      addBiographiesReleases(['v0.6.0', 'v0.3.1']);
+      installBiographies(null, content: 'bio v0.3.1');
+      bundleLinks = _linksBytes('b2');
+      linksFile().writeAsBytesSync(_linksBytes('b2'));
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(biographiesPath()), 'bio v0.6.0');
+      expect(readFile('${biographiesPath()}.version'), 'v0.6.0');
+      expect(linksFile().readAsBytesSync(), _linksBytes('b1'));
+    });
+
+    test('תג מותקן ישן: מתעדכנות עם הקישורים שלא עודכנו בנפרד', () async {
+      addBiographiesReleases(['v0.6.0', 'v0.3.1']);
+      installBiographies('v0.5.9');
+      bundleLinks = _linksBytes('b2');
+      linksFile().writeAsBytesSync(_linksBytes('b2'));
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(biographiesPath()), 'bio v0.6.0');
+      expect(linksFile().readAsBytesSync(), _linksBytes('b1'));
+    });
+
+    test('ביוגרפיות מעודכנות: קישורים שונים שכבר קיימים אינם נדרסים', () async {
+      addBiographies();
+      installBiographies('v1', content: 'current');
+      linksFile().writeAsBytesSync(_linksBytes('b2'));
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(biographiesPath()), 'current');
+      expect(linksFile().readAsBytesSync(), _linksBytes('b2'));
+    });
+
+    test(
+      'ביוגרפיות מעודכנות וקישורי מחברים חסרים: רק הקישורים מותקנים',
+      () async {
+        addBiographies();
+        installBiographies('v1', content: 'current');
+
+        await service().verifyAndUpdate();
+
+        expect(readFile(biographiesPath()), 'current');
+        expect(linksFile().existsSync(), isTrue);
+      },
+    );
+
+    test('קישורי מחברים זהים למותקנים: אינם נכתבים שוב', () async {
+      addBiographies();
+      final links = linksFile()..writeAsBytesSync(_linksBytes('b1'));
+      links.setLastModifiedSync(DateTime(2001));
+      final before = links.statSync().modified;
+      installBiographies('v1', content: 'current');
+
+      await service().verifyAndUpdate();
+
+      expect(links.statSync().modified, before);
+    });
+  });
+
+  group('כשלים בקריאת הכונן', () {
+    test('כשל בקריאת ה-releases של המילון מדווח ואינו פריט חסר', () async {
       addDictionary();
       installDictionary('current');
-      File(p.join(drive.root.path, 'api', 'Otzaria_SeforimMagicIndexer.json'))
-          .deleteSync();
+      drive.releasesFile('Otzaria/SeforimMagicIndexer').deleteSync();
       var unreadable = 0;
 
       await service().verifyAndUpdate(onSourceUnreadable: () => unreadable++);
 
-      expect(unreadable, isPositive);
-      expect(downloaded(), isFalse);
+      expect(unreadable, 1);
+      expect(downloadedDictionary(), isFalse);
       expect(readFile(dictionaryPath()), 'old');
       expect(readFile('${dictionaryPath()}.version'), 'current');
     });
@@ -384,193 +703,10 @@ void main() {
       expect(readFile(dictionaryPath()), 'old');
     });
 
-    test('נמחק לגמרי: חוזר גם אם כבר נמסר', () async {
-      final dictionary = addDictionary();
-      await deliveries().record(CompanionItem.dictionary, dictionary);
-
-      await service().verifyAndUpdate();
-
-      expect(readFile(dictionaryPath()), 'lexical database');
-      expect(readFile('${dictionaryPath()}.version'), dictionary);
-    });
-
-    test('התקנה שנקטעה (סימון בלי קובץ) חוזרת להצעה', () async {
-      final dictionary = addDictionary();
-      File('${dictionaryPath()}.version').writeAsStringSync(dictionary);
-      await deliveries().record(CompanionItem.dictionary, dictionary);
-
-      await service().verifyAndUpdate();
-
-      expect(readFile(dictionaryPath()), 'lexical database');
-    });
-  });
-
-  group('מילון וביוגרפיות', () {
-    test('מילון חדש ממה שבכונן ושנמסר: הקובץ לא נוגע', () async {
-      final dictionary = addDictionary();
-      File(dictionaryPath()).writeAsStringSync('newer');
-      File('${dictionaryPath()}.version').writeAsStringSync('newer-digest');
-      await deliveries().record(CompanionItem.dictionary, dictionary);
-
-      await service().verifyAndUpdate();
-
-      expect(readFile(dictionaryPath()), 'newer');
-      expect(readFile('${dictionaryPath()}.version'), 'newer-digest');
-    });
-
-    test('מילון שהסימון שלו תג שווה ל-release: אינו מוצע', () async {
-      addDictionary();
-      File(dictionaryPath()).writeAsStringSync('same');
-      File('${dictionaryPath()}.version').writeAsStringSync('v1');
-
-      await service().verifyAndUpdate();
-
-      expect(readFile(dictionaryPath()), 'same');
-    });
-
-    test('קישורי מחברים שאינם בכונן: הביוגרפיות מותקנות בלי שגיאה', () async {
-      addBiographies(links: false);
-
-      await service().verifyAndUpdate();
-
-      expect(readFile(biographiesPath()), 'biographies bundle');
-      expect(
-        File(p.join(work.path, AuthorBiographyLinks.fileName)).existsSync(),
-        isFalse,
-      );
-    });
-
-    test('ביוגרפיות חדשות ממה שבכונן ושנמסר: הקובץ לא נוגע', () async {
-      addBiographies();
-      File(biographiesPath()).writeAsStringSync('newer');
-      File('${biographiesPath()}.version').writeAsStringSync('v9');
-      await deliveries().record(CompanionItem.biographies, 'v1');
-
-      await service().verifyAndUpdate();
-
-      expect(readFile(biographiesPath()), 'newer');
-    });
-
-    test(
-      'ביוגרפיות מעודכנות וקישורי מחברים חדשים: רק הקישורים מותקנים',
-      () async {
-        addBiographies();
-        File(biographiesPath()).writeAsStringSync('current');
-        File('${biographiesPath()}.version').writeAsStringSync('v1');
-
-        await service().verifyAndUpdate();
-
-        expect(readFile(biographiesPath()), 'current');
-        expect(
-          File(p.join(work.path, AuthorBiographyLinks.fileName)).existsSync(),
-          isTrue,
-        );
-      },
-    );
-
-    test('קישורי מחברים זהים למותקנים: אינם נכתבים שוב', () async {
-      addBiographies();
-      final links = File(p.join(work.path, AuthorBiographyLinks.fileName))
-        ..writeAsStringSync(
-          jsonEncode({
-            'version': 1,
-            'authors': {'אבן עזרא': 'b1'},
-          }),
-        );
-      links.setLastModifiedSync(DateTime(2001));
-      final before = links.statSync().modified;
-      File(biographiesPath()).writeAsStringSync('current');
-      File('${biographiesPath()}.version').writeAsStringSync('v1');
-
-      await service().verifyAndUpdate();
-
-      expect(links.statSync().modified, before);
-      expect(await deliveries().read(CompanionItem.authorLinks), hasLength(1));
-    });
-  });
-
-  group('שער המראה: כשלים ומגבלות', () {
-    MirrorCompanionGate gate({
-      required Future<String?> Function() installed,
-      Future<CompanionMarker> Function()? onMirror,
-    }) => MirrorCompanionGate(
-      deliveries: deliveries(),
-      probes: {
-        CompanionItem.dictionary: MirrorCompanionProbe(
-          onMirror:
-              onMirror ?? () async => const CompanionMarker.content('mirror'),
-          installed: installed,
-        ),
-      },
-    );
-
-    test('settle כשההתקנה לא קרתה: הסימון אינו נרשם כנמסר', () async {
-      final subject = gate(installed: () async => 'old');
-
-      expect(await subject.offers(CompanionItem.dictionary), isTrue);
-      await subject.settle(CompanionItem.dictionary);
-
-      expect(await deliveries().read(CompanionItem.dictionary), isEmpty);
-    });
-
-    test('settle כשקריאת המותקן נכשלת: לא נרשם ואינו זורק', () async {
-      var installed = 'old';
-      var failRead = false;
-      final subject = gate(
-        installed: () async {
-          if (failRead) throw const FileSystemException('locked');
-          return installed;
-        },
-      );
-
-      expect(await subject.offers(CompanionItem.dictionary), isTrue);
-      installed = 'mirror';
-      failRead = true;
-      await subject.settle(CompanionItem.dictionary);
-
-      expect(await deliveries().read(CompanionItem.dictionary), isEmpty);
-    });
-
-    test('settle אחרי התקנה שהושלמה: נרשם כנמסר', () async {
-      var installed = 'old';
-      final subject = gate(installed: () async => installed);
-
-      expect(await subject.offers(CompanionItem.dictionary), isTrue);
-      installed = 'mirror';
-      await subject.settle(CompanionItem.dictionary);
-
-      expect(await deliveries().read(CompanionItem.dictionary), ['mirror']);
-    });
-
-    for (final (name, error) in [
-      ('נכשלה', StateError('download failed')),
-      ('בוטלה', const PatchDownloadCancelled()),
-    ]) {
-      test('הורדה שהמילון $name: ההתקנה והסימון לא משתנים', () async {
-        addDictionary();
-        installDictionary('older-digest');
-
-        await service(
-          dictionary: (c) => _FailingDictionary(
-            client: c,
-            destinationProvider: () async => dictionaryPath(),
-            error: error,
-          ),
-        ).verifyAndUpdate();
-
-        expect(readFile(dictionaryPath()), 'old');
-        expect(readFile('${dictionaryPath()}.version'), 'older-digest');
-        expect(await deliveries().read(CompanionItem.dictionary), isEmpty);
-      });
-    }
-
     test('כשל בקריאת הכונן לביוגרפיות מדווח ואינו פריט חסר', () async {
       addBiographies();
-      File(biographiesPath()).writeAsStringSync('current');
-      File('${biographiesPath()}.version').writeAsStringSync('older');
-      File(
-        p.join(drive.root.path, 'api', 'Otzaria_toldot-gedolei-yisrael.json'),
-      ).deleteSync();
+      installBiographies('older', content: 'current');
+      drive.releasesFile('Otzaria/toldot-gedolei-yisrael').deleteSync();
       var unreadable = 0;
 
       await service().verifyAndUpdate(onSourceUnreadable: () => unreadable++);
@@ -578,25 +714,18 @@ void main() {
       expect(unreadable, 1);
       expect(readFile(biographiesPath()), 'current');
       expect(readFile('${biographiesPath()}.version'), 'older');
-      expect(await deliveries().read(CompanionItem.biographies), isEmpty);
     });
 
     test('כשל בקריאת הכונן לקישורי מחברים מדווח ואינו פריט חסר', () async {
       addBiographies();
-      File(biographiesPath()).writeAsStringSync('current');
-      File('${biographiesPath()}.version').writeAsStringSync('v1');
-      final backing = drive._files[AuthorBiographyLinks.downloadUrl]!['path']!;
-      File(p.join(drive.root.path, backing as String)).deleteSync();
+      installBiographies('v1', content: 'current');
+      drive.removeBacking(AuthorBiographyLinks.downloadUrl);
       var unreadable = 0;
 
       await service().verifyAndUpdate(onSourceUnreadable: () => unreadable++);
 
       expect(unreadable, 1);
-      expect(
-        File(p.join(work.path, AuthorBiographyLinks.fileName)).existsSync(),
-        isFalse,
-      );
-      expect(await deliveries().read(CompanionItem.authorLinks), isEmpty);
+      expect(linksFile().existsSync(), isFalse);
     });
 
     test('קישורי מחברים שאינם בכונן כלל: אינם מדווחים ככשל קריאה', () async {
@@ -608,180 +737,745 @@ void main() {
       expect(unreadable, 0);
     });
 
-    test(
-      'מגבלה מכוונת: כונן ישן שמעולם לא נמסר מוצע פעם אחת מול גרסת רשת חדשה',
-      () async {
-        addDictionary();
-        installDictionary('newer-network-digest', content: 'newer');
+    test('כונן שנשלף באמצע קריאת גוף המילון: מדווח פעם אחת ועוצר', () async {
+      addDictionary();
+      addBiographies();
+      drive.removeBacking(_dictionaryUrl);
+      var unreadable = 0;
 
-        await service().verifyAndUpdate();
-        expect(
-          client.urls.any((u) => u.toString() == _dictionaryUrl),
-          isTrue,
-        );
-        expect(readFile(dictionaryPath()), 'lexical database');
+      await service().verifyAndUpdate(onSourceUnreadable: () => unreadable++);
 
-        installDictionary('newer-network-digest', content: 'newer');
-        await service().verifyAndUpdate();
+      expect(unreadable, 1);
+      expect(File(dictionaryPath()).existsSync(), isFalse);
+      expect(File(biographiesPath()).existsSync(), isFalse);
+      expect(downloadedBiographies(), isFalse);
+    });
 
-        expect(
-          client.urls.any((u) => u.toString() == _dictionaryUrl),
-          isFalse,
-        );
-        expect(readFile(dictionaryPath()), 'newer');
-      },
-    );
+    test('כונן שנשלף באמצע קריאת גוף הביוגרפיות: מדווח פעם אחת', () async {
+      addBiographies();
+      drive.removeBacking(_biographiesUrl);
+      var unreadable = 0;
+
+      await service().verifyAndUpdate(onSourceUnreadable: () => unreadable++);
+
+      expect(unreadable, 1);
+      expect(File(biographiesPath()).existsSync(), isFalse);
+      expect(linksFile().existsSync(), isFalse);
+      final linksUrl = AuthorBiographyLinks.downloadUrl;
+      expect(client.urls.any((u) => u.toString() == linksUrl), isFalse);
+    });
+
+    test('כשל בקריאת ה-releases של הקטלוג מדווח ועוצר את השאר', () async {
+      addCatalog();
+      addDictionary();
+      drive.releasesFile('Otzaria/otzar-HB_catalog').deleteSync();
+      var unreadable = 0;
+
+      await service().verifyAndUpdate(onSourceUnreadable: () => unreadable++);
+
+      expect(unreadable, 1);
+      expect(File(dictionaryPath()).existsSync(), isFalse);
+    });
+
+    for (final (name, error) in [
+      ('נכשלה', StateError('download failed')),
+      ('בוטלה', const PatchDownloadCancelled()),
+    ]) {
+      test('הורדה שהמילון $name: ההתקנה לא משתנה ואין דיווח', () async {
+        final digests = addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+        installDictionary(digests['v0.3.1'], content: 'old');
+        var unreadable = 0;
+
+        await service(
+          dictionary: (c) => _FailingDictionary(
+            client: c,
+            destinationProvider: () async => dictionaryPath(),
+            error: error,
+          ),
+        ).verifyAndUpdate(onSourceUnreadable: () => unreadable++);
+
+        expect(unreadable, 0);
+        expect(readFile(dictionaryPath()), 'old');
+        expect(readFile('${dictionaryPath()}.version'), digests['v0.3.1']);
+      });
+    }
   });
 
-  group('MirrorCompanionGate.shouldOffer', () {
-    const marker = CompanionMarker(tag: 'v10', digest: 'D');
+  group('מקור מקומי: בלי מדיניות הורדה של רשת', () {
+    late DownloadNetworkPolicy savedPolicy;
+    late DownloadNetworkPolicy wifiOnly;
 
-    // (מותקן, נמסר) → מוצע
-    final table = <(String?, List<String>, bool)>[
-      ('D', [], false),
-      ('D', ['D'], false),
-      ('D', ['other'], false),
-      ('v10', [], false),
-      ('old', [], true),
-      ('newer', [], true),
-      ('old', ['D'], false),
-      ('newer', ['D'], false),
-      ('old', ['v10'], false),
-      ('old', ['other'], true),
-      ('old', ['other', 'D'], false),
-      ('old', ['D', 'other'], false),
-      (null, [], true),
-      (null, ['D'], true),
+    setUp(() {
+      savedPolicy = DownloadNetworkPolicy.instance;
+      wifiOnly = DownloadNetworkPolicy(
+        isAndroid: true,
+        wifiOnlyReader: () => true,
+        wifiChanges: () => const Stream<bool>.empty(),
+      );
+      DownloadNetworkPolicy.instance = wifiOnly;
+    });
+
+    tearDown(() async {
+      DownloadNetworkPolicy.instance = savedPolicy;
+      await wifiOnly.dispose();
+    });
+
+    test('הנלווים מותקנים מהכונן גם כש-Wi-Fi בלבד ואין Wi-Fi', () async {
+      addDictionary();
+      addBiographies();
+      addCatalog();
+      final statuses = <String>[];
+
+      await service()
+          .verifyAndUpdate(onStatus: (message, _) => statuses.add(message))
+          .timeout(const Duration(seconds: 20));
+
+      expect(statuses, isNot(contains(CommonMessages.waitingForWifi)));
+      expect(readFile(dictionaryPath()), 'lexical database');
+      expect(readFile(biographiesPath()), 'biographies bundle');
+      expect(linksFile().existsSync(), isTrue);
+    });
+
+    test('הורדת קובץ מאומת מהכונן אינה ממתינה ל-Wi-Fi', () async {
+      addBiographies();
+      var waited = false;
+      final destination = p.join(work.path, 'verified.bin');
+
+      await service()
+          .downloadVerifiedFile(
+            url: _biographiesUrl,
+            destPath: destination,
+            resumeIdentity: 'test',
+            expectedSize: biographiesBytes.length,
+            expectedSha256: sha256.convert(biographiesBytes).toString(),
+            onWaitingForWifi: () => waited = true,
+          )
+          .timeout(const Duration(seconds: 20));
+
+      expect(waited, isFalse);
+      expect(File(destination).readAsBytesSync(), biographiesBytes);
+    });
+
+    test('runDownload: מקור מקומי רץ ישר, ורשת ממתינה', () async {
+      var waited = false;
+      final local = MirrorReadClient(
+        LibraryMirrorHttpClient(drive.build()),
+        MirrorReadMonitor(),
+      );
+
+      expect(
+        await runDownload(local, () async => 1, onWaiting: () => waited = true),
+        1,
+      );
+      expect(waited, isFalse);
+
+      await expectLater(
+        runDownload(
+          _PlainClient(LibraryMirrorHttpClient(drive.build())),
+          () async => 1,
+          onWaiting: () => waited = true,
+          checkCancelled: () {
+            if (waited) throw const PatchDownloadCancelled();
+          },
+        ),
+        throwsA(isA<PatchDownloadCancelled>()),
+      );
+      expect(waited, isTrue);
+      expect(isLocalSourceClient(null), isFalse);
+    });
+
+    test('בקרה: אותו מוריד בלי סימון מקור מקומי ממתין ל-Wi-Fi', () async {
+      addDictionary();
+      var waited = false;
+      final plain = _PlainClient(LibraryMirrorHttpClient(drive.build()));
+      final downloader = MagicDictionaryDownloader(
+        client: plain,
+        destinationProvider: () async => dictionaryPath(),
+      );
+
+      await downloader.ensureLatest(
+        onWaitingForWifi: () => waited = true,
+        checkCancelled: () {
+          if (waited) throw const PatchDownloadCancelled();
+        },
+      );
+
+      expect(waited, isTrue);
+      expect(File(dictionaryPath()).existsSync(), isFalse);
+    });
+  });
+
+  group('עותק שארוז באפליקציה וקישורי מחברים', () {
+    test('חבילה חדשה מהכונן או לא מוכרת: לא נדרסת', () async {
+      addBiographiesReleases(['v0.6.0', 'v0.3.1']);
+      bundleBiographies = utf8.encode('bundled and newer');
+      bundleLinks = _linksBytes('b2');
+
+      await service().verifyAndUpdate();
+
+      expect(downloadedBiographies(), isFalse);
+      expect(File(biographiesPath()).existsSync(), isFalse);
+      expect(linksFile().existsSync(), isFalse);
+    });
+
+    test('חבילה של release ישן: מתעדכנת עם קישורים שלא עודכנו', () async {
+      addBiographiesReleases(['v0.6.0', 'v0.3.1']);
+      bundleBiographies = utf8.encode('bio v0.3.1');
+      bundleLinks = _linksBytes('b2');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(biographiesPath()), 'bio v0.6.0');
+      expect(linksFile().readAsBytesSync(), _linksBytes('b1'));
+    });
+
+    test('קישורים שונים מהחבילה: נשארים גם כשהביוגרפיות מתעדכנות', () async {
+      addBiographiesReleases(['v0.6.0', 'v0.3.1']);
+      installBiographies('v0.5.9');
+      bundleLinks = _linksBytes('b2');
+      linksFile().writeAsBytesSync(_linksBytes('b3'));
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(biographiesPath()), 'bio v0.6.0');
+      expect(linksFile().readAsBytesSync(), _linksBytes('b3'));
+    });
+
+    test('ביוגרפיות שהוצעו וההתקנה נכשלה: הקישורים אינם מותקנים', () async {
+      addBiographiesReleases(['v0.6.0', 'v0.3.1']);
+      bundleBiographies = utf8.encode('bio v0.3.1');
+      bundleLinks = _linksBytes('b2');
+
+      await service(
+        biographies: (c) => _FailingBiographies(
+          client: c,
+          destinationProvider: () async => biographiesPath(),
+          loadAsset: loadAsset,
+        ),
+      ).verifyAndUpdate();
+
+      expect(File(biographiesPath()).existsSync(), isFalse);
+      expect(linksFile().existsSync(), isFalse);
+    });
+
+    test('קישורים חסרים לגמרי: מותקנים גם כשהביוגרפיות מעודכנות', () async {
+      addBiographies();
+      installBiographies('v1', content: 'current');
+
+      await service().verifyAndUpdate();
+
+      expect(linksFile().existsSync(), isTrue);
+    });
+  });
+
+  group('עותק ממתין, סימונים ופגינציה', () {
+    test('עותק ממתין חדש מהכונן: לא נדרס', () async {
+      final digests = addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary(digests['v0.3.1'], content: 'lexical v0.3.1');
+      File('${dictionaryPath()}.next').writeAsStringSync('staged');
+      File('${dictionaryPath()}.next.version').writeAsStringSync('v0.9.0');
+
+      await service().verifyAndUpdate();
+
+      expect(downloadedDictionary(), isFalse);
+      expect(readFile('${dictionaryPath()}.next'), 'staged');
+    });
+
+    test('עותק ממתין ישן מהכונן: הכונן מוצע', () async {
+      final digests = addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary(digests['v0.3.1'], content: 'lexical v0.3.1');
+      File('${dictionaryPath()}.next').writeAsStringSync('staged');
+      File('${dictionaryPath()}.next.version').writeAsStringSync('v0.3.5');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'lexical v0.4.1');
+    });
+
+    test('סימון בכתיב V גדול או digest באותיות גדולות: מזוהה', () async {
+      final digests = addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary('V0.3.1', content: 'lexical v0.3.1');
+
+      await service().verifyAndUpdate();
+      expect(readFile(dictionaryPath()), 'lexical v0.4.1');
+
+      installDictionary(
+        '  ${digests['v0.3.1']!.toUpperCase()}\n',
+        content: 'lexical v0.3.1',
+      );
+      await service().verifyAndUpdate();
+      expect(readFile(dictionaryPath()), 'lexical v0.4.1');
+    });
+
+    test('סימון פגום: התוכן נבדק, וסימון פגום על תוכן ישן מתרפא', () async {
+      addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary('garbage', content: 'lexical v0.3.1');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'lexical v0.4.1');
+    });
+
+    test('סימון פגום על תוכן לא מוכר: נשאר', () async {
+      addDictionaryReleases(['v0.4.1', 'v0.3.1']);
+      installDictionary('garbage', content: 'mine');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'mine');
+    });
+
+    test('digest של release שמעבר לעמוד הראשון נמצא', () async {
+      final tags = [for (var i = 104; i >= 0; i--) 'v1.$i'];
+      final digests = addDictionaryReleases(tags);
+      installDictionary(digests['v1.0'], content: 'lexical v1.0');
+
+      await service().verifyAndUpdate();
+
+      expect(readFile(dictionaryPath()), 'lexical v1.104');
+    });
+
+    final valid = {
+      'tag_name': 'v1',
+      'assets': [
+        {
+          'name': 'x',
+          'browser_download_url':
+              'https://github.com/Otzaria/toldot-gedolei-yisrael/releases/'
+              'download/v1/biographies-app.json.gz',
+        },
+      ],
+    };
+
+    test('ביוגרפיות: release פגום או בלי נכסים מדולג', () async {
+      final downloader = BiographiesDownloader(
+        client: MockClient(
+          (_) async => http.Response(
+            jsonEncode([
+              5,
+              {'tag_name': 'a'},
+              {'tag_name': 'b', 'assets': 'oops'},
+              valid,
+            ]),
+            200,
+          ),
+        ),
+        loadAsset: loadAsset,
+      );
+
+      final releases = await downloader.fetchReleases();
+
+      expect(releases.map((r) => r.tag), ['v1']);
+    });
+
+    test('מילון: release פגום או בלי נכסים מדולג', () async {
+      final url =
+          'https://github.com/Otzaria/SeforimMagicIndexer/releases/download/'
+          'v1/$_dictionaryName';
+      final downloader = MagicDictionaryDownloader(
+        client: MockClient(
+          (_) async => http.Response(
+            jsonEncode([
+              'x',
+              {'tag_name': 'a'},
+              {'tag_name': 'b', 'assets': 7},
+              {
+                'tag_name': 'v1',
+                'assets': [
+                  {'name': _dictionaryName, 'browser_download_url': url},
+                ],
+              },
+            ]),
+            200,
+          ),
+        ),
+      );
+
+      final releases = await downloader.fetchReleases();
+
+      expect(releases.map((r) => r.tag), ['v1']);
+    });
+
+    test('קובץ ריק אינו שמיש, וקריאת תוכן שנכשלה מחזירה null', () async {
+      File(biographiesPath()).writeAsStringSync('');
+      final downloader = BiographiesDownloader(
+        client: MockClient((_) async => http.Response('', 404)),
+        destinationProvider: () async => biographiesPath(),
+        loadAsset: loadAsset,
+      );
+      expect(await downloader.hasUsableFile(), isFalse);
+
+      File(biographiesPath()).deleteSync();
+      expect(await downloader.hasUsableFile(), isFalse);
+      expect(await downloader.installedContentSha256(), isNull);
+
+      final dictionary = MagicDictionaryDownloader(
+        client: MockClient((_) async => http.Response('', 404)),
+        destinationProvider: () async => dictionaryPath(),
+      );
+      expect(await dictionary.installedContentSha256(), isNull);
+    });
+  });
+
+  group('קטלוג מהכונן', () {
+    test('קובץ קיים שגרסתו אינה נקראת: אין התקנה מהכונן', () async {
+      addCatalog();
+      catalogVersion = null;
+      File(p.join(work.path, 'catalog.db')).writeAsStringSync('locked');
+
+      await service().verifyAndUpdate();
+
+      expect(catalog.statuses, isEmpty);
+    });
+
+    test('קובץ קיים עם גרסה קריאה: נבדק כרגיל', () async {
+      addCatalog();
+      File(p.join(work.path, 'catalog.db')).writeAsStringSync('db');
+
+      await service().verifyAndUpdate();
+
+      expect(catalog.statuses, [200]);
+    });
+
+    test('בלי קובץ: נבדק כרגיל גם בלי גרסה', () async {
+      addCatalog();
+      catalogVersion = null;
+
+      await service().verifyAndUpdate();
+
+      expect(catalog.statuses, [200]);
+    });
+  });
+
+  group('כונן תקוע וכשל שהתאושש', () {
+    const quick = Duration(milliseconds: 100);
+
+    test('בדיקת המראה של המילון נתקעת: מדווח פעם אחת', () async {
+      addDictionary();
+      installDictionary('v0.1');
+      var unreadable = 0;
+
+      await service(
+        readTimeout: quick,
+        wrap: (mirror) => _FaultyClient(
+          mirror,
+          (r) => r.url.path.contains('SeforimMagicIndexer')
+              ? Completer<http.StreamedResponse>().future
+              : null,
+        ),
+      ).verifyAndUpdate(onSourceUnreadable: () => unreadable++);
+
+      expect(unreadable, 1);
+      expect(readFile(dictionaryPath()), 'old');
+    });
+
+    test('גוף ההורדה נתקע: מדווח פעם אחת גם כשהמוריד בולע', () async {
+      addDictionary();
+      var unreadable = 0;
+
+      await service(
+        readTimeout: quick,
+        wrap: (mirror) => _FaultyClient(
+          mirror,
+          (r) => r.url.path.endsWith('/$_dictionaryName')
+              ? Future.value(
+                  http.StreamedResponse(
+                    Completer<List<int>>().future.asStream(),
+                    200,
+                    contentLength: dictionaryBytes.length,
+                    request: r,
+                  ),
+                )
+              : null,
+        ),
+      ).verifyAndUpdate(onSourceUnreadable: () => unreadable++);
+
+      expect(unreadable, 1);
+      expect(File(dictionaryPath()).existsSync(), isFalse);
+    });
+
+    test('בקשה חוזרת לאותה כתובת שהצליחה מבטלת את הכשל', () async {
+      addDictionary();
+      final monitor = MirrorReadMonitor();
+      var calls = 0;
+      final faulty = _FaultyClient(
+        LibraryMirrorHttpClient(drive.build()),
+        (r) => calls++ == 0
+            ? Future.error(const FileSystemException('unplugged'))
+            : null,
+      );
+      final client = MirrorReadClient(faulty, monitor);
+      final url = Uri.parse(_dictionaryUrl);
+
+      await expectLater(client.get(url), throwsA(isA<FileSystemException>()));
+      expect((await client.get(url)).statusCode, 200);
+
+      expect(monitor.take(), isNull);
+    });
+
+    test('כשל באמצע גוף ללא בקשה חוזרת נשאר רשום', () async {
+      addDictionary();
+      final monitor = MirrorReadMonitor();
+      final faulty = _FaultyClient(
+        LibraryMirrorHttpClient(drive.build()),
+        (r) => Future.value(
+          http.StreamedResponse(
+            Stream<List<int>>.error(const FileSystemException('cut')),
+            200,
+            request: r,
+          ),
+        ),
+      );
+      final client = MirrorReadClient(faulty, monitor);
+
+      await expectLater(
+        client.get(Uri.parse(_dictionaryUrl)),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      expect(monitor.take(), isA<FileSystemException>());
+    });
+
+    test('הסימון מקור מקומי נגזר מהלקוח שעוטפים', () {
+      final monitor = MirrorReadMonitor();
+      final plain = _PlainClient(LibraryMirrorHttpClient(drive.build()));
+
+      expect(MirrorReadClient(plain, monitor).isLocalSource, isFalse);
+      expect(
+        MirrorReadClient(
+          LibraryMirrorHttpClient(drive.build()),
+          monitor,
+        ).isLocalSource,
+        isTrue,
+      );
+    });
+  });
+
+  group('בדיקה חוזרת לפני ההחלפה', () {
+    test('מילון: עותק שהורד נזרק כשכבר אין הצדקה להחליף', () async {
+      addDictionary();
+      final downloader = MagicDictionaryDownloader(
+        client: LibraryMirrorHttpClient(drive.build()),
+        destinationProvider: () async => dictionaryPath(),
+        mayInstall: () async => false,
+      );
+
+      await downloader.ensureLatest();
+
+      expect(File(dictionaryPath()).existsSync(), isFalse);
+      expect(File('${dictionaryPath()}.next').existsSync(), isFalse);
+      expect(File('${dictionaryPath()}.next.version').existsSync(), isFalse);
+    });
+
+    test('ביוגרפיות: עותק שהורד נזרק ללא סימון וללא קובץ זמני', () async {
+      addBiographies();
+      final downloader = BiographiesDownloader(
+        client: LibraryMirrorHttpClient(drive.build()),
+        destinationProvider: () async => biographiesPath(),
+        loadAsset: loadAsset,
+        mayInstall: () async => false,
+      );
+
+      await downloader.ensureLatest();
+
+      expect(File(biographiesPath()).existsSync(), isFalse);
+      expect(File('${biographiesPath()}.part').existsSync(), isFalse);
+      expect(File('${biographiesPath()}.version').existsSync(), isFalse);
+    });
+
+    test('stillOffered: עותק חדש שהותקן בינתיים חוסם', () async {
+      InstalledCompanion installed = const AbsentCompanion();
+      final gate = MirrorCompanionGate(
+        probes: {
+          CompanionItem.dictionary: MirrorCompanionProbe(
+            onMirror: () async => const CompanionMarker(tag: 'v10'),
+            installed: () async => installed,
+          ),
+        },
+      );
+
+      expect(await gate.offers(CompanionItem.dictionary), isTrue);
+      expect(await gate.stillOffered(CompanionItem.dictionary), isTrue);
+      installed = const MarkedCompanion('v11');
+      expect(await gate.stillOffered(CompanionItem.dictionary), isFalse);
+    });
+  });
+
+  group('סדר גרסאות', () {
+    test('compareTags משווה מספרית ולא לפי מחרוזת', () {
+      expect(MirrorCompanionGate.compareTags('v0.10.0', 'v0.9.0'), isPositive);
+      expect(MirrorCompanionGate.compareTags('v0.3.1', 'v0.4.1'), isNegative);
+      expect(MirrorCompanionGate.compareTags('v0.4.1', 'v0.3.1'), isPositive);
+      expect(MirrorCompanionGate.compareTags('v1', 'v1.0.0'), 0);
+      expect(MirrorCompanionGate.compareTags('0.2.0', 'v0.2.0'), 0);
+    });
+
+    test('normalizeMarker מנקה ומאחד סימונים', () {
+      final hex = 'AB' * 32;
+      expect(
+        MirrorCompanionGate.normalizeMarker(' $hex\n'),
+        hex.toLowerCase(),
+      );
+      expect(MirrorCompanionGate.normalizeMarker('V0.3'), 'V0.3');
+      expect(MirrorCompanionGate.normalizeMarker('garbage'), isNull);
+      expect(MirrorCompanionGate.normalizeMarker('abc123'), isNull);
+      expect(MirrorCompanionGate.normalizeMarker('  '), isNull);
+      expect(MirrorCompanionGate.normalizeMarker(null), isNull);
+    });
+
+    test('תג שאינו נקודתי-מספרי אינו ניתן להשוואה', () {
+      expect(MirrorCompanionGate.compareTags('nightly', 'v1'), isNull);
+      expect(MirrorCompanionGate.compareTags('v1.0.0-rc1', 'v1'), isNull);
+      expect(MirrorCompanionGate.compareTags('v1', ''), isNull);
+    });
+  });
+
+  group('MirrorCompanionGate', () {
+    const mirror = CompanionMarker(tag: 'v10', digest: 'D');
+    const known = [
+      CompanionMarker(tag: 'v9', digest: 'N9'),
+      CompanionMarker(tag: 'v10', digest: 'D'),
+      CompanionMarker(tag: 'v2', digest: 'N2'),
     ];
 
-    for (final (installed, delivered, offered) in table) {
-      test('מותקן=$installed נמסר=$delivered → ${offered ? "מוצע" : "לא"}', () {
+    final table = <(String, InstalledCompanion, bool)>[
+      ('חסר', const AbsentCompanion(), true),
+      ('digest של המראה', const MarkedCompanion('D'), false),
+      ('תג של המראה', const MarkedCompanion('v10'), false),
+      ('אותו תג בכתיבה אחרת', const MarkedCompanion('v10.0'), false),
+      ('תג ישן', const MarkedCompanion('v9'), true),
+      ('תג חדש', const MarkedCompanion('v11'), false),
+      ('digest של release ישן', const MarkedCompanion('N9'), true),
+      ('digest של release ישן מאוד', const MarkedCompanion('N2'), true),
+      ('digest לא מוכר', const MarkedCompanion('unknown'), false),
+      ('תג לא נקודתי', const MarkedCompanion('nightly'), false),
+      ('ללא סימון, release ישן', UnmarkedCompanion(() async => 'N9'), true),
+      ('ללא סימון, המראה', UnmarkedCompanion(() async => 'D'), false),
+      ('ללא סימון, לא מוכר', UnmarkedCompanion(() async => 'zzz'), false),
+      ('ללא סימון, לא נקרא', UnmarkedCompanion(() async => null), false),
+    ];
+
+    for (final (name, installed, offered) in table) {
+      test('$name → ${offered ? "מוצע" : "לא מוצע"}', () async {
         expect(
-          MirrorCompanionGate.shouldOffer(
-            mirror: marker,
+          await MirrorCompanionGate.shouldOffer(
+            mirror: mirror,
             installed: installed,
-            delivered: delivered,
+            releases: () async => known,
           ),
           offered,
         );
       });
     }
 
+    test('תג נקודתי מושווה בלי לקרוא את רשימת ה-releases', () async {
+      var reads = 0;
+
+      await MirrorCompanionGate.shouldOffer(
+        mirror: mirror,
+        installed: const MarkedCompanion('v9'),
+        releases: () async {
+          reads++;
+          return known;
+        },
+      );
+
+      expect(reads, 0);
+    });
+
     test('בלי digest: התג הוא הסימון', () {
       const tagOnly = CompanionMarker(tag: 'v3');
-      expect(tagOnly.record, 'v3');
       expect(tagOnly.matches('v3'), isTrue);
       expect(tagOnly.matches('v2'), isFalse);
       expect(tagOnly.matches(''), isFalse);
     });
-  });
 
-  group('MirrorCompanionDeliveryStore', () {
-    test('צובר סימונים לפי פריט, ושומר את האחרים', () async {
-      final store = deliveries();
-      expect(await store.read(CompanionItem.biographies), isEmpty);
-
-      await store.record(CompanionItem.biographies, 'a');
-      await store.record(CompanionItem.dictionary, 'b');
-      await store.record(CompanionItem.biographies, 'c');
-      await store.record(CompanionItem.biographies, 'a');
-
-      expect(await store.read(CompanionItem.biographies), ['c', 'a']);
-      expect(await store.read(CompanionItem.dictionary), ['b']);
-    });
-
-    test('שומר רק את הסימונים האחרונים', () async {
-      final store = deliveries();
-      const max = MirrorCompanionDeliveryStore.maxMarkersPerItem;
-
-      for (var i = 0; i < max + 5; i++) {
-        await store.record(CompanionItem.biographies, 'm$i');
-      }
-
-      final kept = await store.read(CompanionItem.biographies);
-      expect(kept, hasLength(max));
-      expect(kept.first, 'm5');
-      expect(kept.last, 'm${max + 4}');
-    });
-
-    test(
-      'סימון ישן שנרשם שוב עובר לסוף ושורד, והישנים האחרים נשכחים',
-      () async {
-        final store = deliveries();
-        const max = MirrorCompanionDeliveryStore.maxMarkersPerItem;
-        await store.record(CompanionItem.biographies, 'old');
-        for (var i = 0; i < max - 1; i++) {
-          await store.record(CompanionItem.biographies, 'm$i');
-        }
-
-        await store.record(CompanionItem.biographies, 'old');
-        for (var i = 0; i < max - 1; i++) {
-          await store.record(CompanionItem.biographies, 'n$i');
-        }
-
-        var kept = await store.read(CompanionItem.biographies);
-        expect(kept, hasLength(max));
-        expect(kept.first, 'old');
-        expect(kept.any((m) => m.startsWith('m')), isFalse);
-
-        await store.record(CompanionItem.biographies, 'n$max');
-        kept = await store.read(CompanionItem.biographies);
-        expect(kept, isNot(contains('old')));
+    MirrorCompanionGate gate({
+      Future<CompanionMarker> Function()? onMirror,
+      MirrorReadMonitor? monitor,
+    }) => MirrorCompanionGate(
+      monitor: monitor,
+      probes: {
+        CompanionItem.dictionary: MirrorCompanionProbe(
+          onMirror: onMirror ?? () async => mirror,
+          installed: () async => const AbsentCompanion(),
+        ),
       },
     );
 
-    test('רישום הסימון האחרון שוב אינו כותב את הקובץ מחדש', () async {
-      final store = deliveries();
-      await store.record(CompanionItem.biographies, 'a');
-      await store.record(CompanionItem.biographies, 'b');
-      final file = File(
-        p.join(
-          work.path,
-          'data',
-          MirrorCompanionDeliveryStore.deliveredFileName,
-        ),
+    test('פריט בלי probe (הקטלוג) מוצע תמיד', () async {
+      expect(await gate().offers(CompanionItem.catalog), isTrue);
+    });
+
+    test('כשל קריאה של הכונן בבדיקת המראה נזרק כמקור שלא נקרא', () async {
+      final subject = gate(
+        onMirror: () async => throw const LibraryMirrorException('gone'),
       );
-      final marked = DateTime(2001);
-      file.setLastModifiedSync(marked);
 
-      await store.record(CompanionItem.biographies, 'b');
-
-      expect(file.statSync().modified, marked);
-      expect(await store.read(CompanionItem.biographies), ['a', 'b']);
+      await expectLater(
+        subject.offers(CompanionItem.dictionary),
+        throwsA(isA<CompanionSourceUnreadable>()),
+      );
     });
 
-    test('קובץ בפורמט הישן (סימון בודד) נקרא ונשמר בכתיבה הבאה', () async {
-      File(
-          p.join(
-            work.path,
-            'data',
-            MirrorCompanionDeliveryStore.deliveredFileName,
-          ),
-        )
-        ..createSync(recursive: true)
-        ..writeAsStringSync(jsonEncode({'biographies': 'old', 'catalog': ''}));
-      final store = deliveries();
+    test('פריט שאינו בכונן אינו מוצע ואינו זורק', () async {
+      final subject = gate(onMirror: () async => throw Exception('404'));
 
-      expect(await store.read(CompanionItem.biographies), ['old']);
-      expect(await store.read(CompanionItem.catalog), isEmpty);
-      await store.record(CompanionItem.biographies, 'new');
-      expect(await store.read(CompanionItem.biographies), ['old', 'new']);
+      expect(await subject.offers(CompanionItem.dictionary), isFalse);
     });
 
-    test('קובץ פגום נקרא כריק ונדרס בכתיבה הבאה', () async {
-      final file = File(
-        p.join(
-          work.path,
-          'data',
-          MirrorCompanionDeliveryStore.deliveredFileName,
-        ),
-      )..createSync(recursive: true);
-      file.writeAsStringSync('{not json');
-      final store = deliveries();
+    test('checkSource זורק פעם אחת על כשל שנרשם, ולא על ביטול', () async {
+      final monitor = MirrorReadMonitor();
+      final subject = gate(monitor: monitor);
 
-      expect(await store.read(CompanionItem.biographies), isEmpty);
-      await store.record(CompanionItem.biographies, 'a');
-      expect(await store.read(CompanionItem.biographies), ['a']);
+      monitor.note(http.RequestAbortedException());
+      await subject.checkSource(CompanionItem.dictionary);
+
+      monitor.note(const FileSystemException('unplugged'));
+      monitor.note(const LibraryMirrorException('second'));
+      await expectLater(
+        subject.checkSource(CompanionItem.dictionary),
+        throwsA(isA<CompanionSourceUnreadable>()),
+      );
+      await subject.checkSource(CompanionItem.dictionary);
+    });
+
+    test('כשל שנרשם בזמן שהבדיקה שלילית עדיין מדווח', () async {
+      final monitor = MirrorReadMonitor();
+      final subject = gate(
+        monitor: monitor,
+        onMirror: () async {
+          monitor.note(const FileSystemException('cut'));
+          throw Exception('404');
+        },
+      );
+
+      await expectLater(
+        subject.offers(CompanionItem.dictionary),
+        throwsA(isA<CompanionSourceUnreadable>()),
+      );
+    });
+
+    final driveErrors = [TimeoutException('hang'), http.ClientException('x')];
+    for (final error in driveErrors) {
+      test('${error.runtimeType} בבדיקת המראה: מקור שלא נקרא', () async {
+        final subject = gate(onMirror: () async => throw error);
+
+        await expectLater(
+          subject.offers(CompanionItem.dictionary),
+          throwsA(isA<CompanionSourceUnreadable>()),
+        );
+      });
+    }
+
+    test('offers מנקה כשל שנרשם בפריט הקודם', () async {
+      final monitor = MirrorReadMonitor();
+      final subject = gate(monitor: monitor);
+      monitor.note(const FileSystemException('previous'));
+
+      await subject.offers(CompanionItem.dictionary);
+
+      await subject.checkSource(CompanionItem.dictionary);
     });
   });
 }

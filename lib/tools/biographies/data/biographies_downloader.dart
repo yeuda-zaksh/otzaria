@@ -1,10 +1,11 @@
 import 'package:otzaria/core/download_http_client.dart';
-import 'package:otzaria/core/download_network_policy.dart';
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
 import 'package:otzaria/core/app_paths.dart';
 import 'package:otzaria/tools/biographies/data/author_biography_links.dart';
@@ -20,7 +21,14 @@ class BiographiesRelease {
   /// Direct download URL of the `biographies-app.json.gz` asset.
   final Uri downloadUrl;
 
-  const BiographiesRelease({required this.tag, required this.downloadUrl});
+  /// ה-sha256 של הנכס כפי שדווח ב-API (`digest`), או `null` כשאינו זמין.
+  final String? sha256;
+
+  const BiographiesRelease({
+    required this.tag,
+    required this.downloadUrl,
+    this.sha256,
+  });
 }
 
 /// Downloads the "Toldot Gedolei Yisrael" bundle (`biographies-app.json.gz`)
@@ -35,6 +43,17 @@ class BiographiesDownloader {
   static const String latestReleaseApi =
       'https://api.github.com/repos/Otzaria/toldot-gedolei-yisrael/releases/latest';
 
+  /// רשימת ה-releases, להשוואת גרסאות מול מקור שמחזיק גם ישנים.
+  static const String releasesApi =
+      'https://api.github.com/repos/Otzaria/toldot-gedolei-yisrael/releases'
+      '?per_page=$_releasesPerPage';
+  static const int _releasesPerPage = 100;
+  static const int _maxReleasePages = 10;
+
+  static final RegExp _sha256DigestPattern = RegExp(
+    r'^sha256:[0-9a-fA-F]{64}$',
+  );
+
   static const String _assetSuffix = '/biographies-app.json.gz';
 
   /// The Ta Shma file of earlier versions, removed once the new one is in.
@@ -46,14 +65,22 @@ class BiographiesDownloader {
   final bool _ownsClient;
   bool _disposed = false;
   final Future<String> Function() _destinationProvider;
+  final Future<ByteData> Function(String key) _loadAsset;
+
+  /// נבדק אחרי ההורדה ולפני ההחלפה; `false` זונח את העותק שהורד.
+  final Future<bool> Function()? _mayInstall;
 
   BiographiesDownloader({
     http.Client? client,
     Future<String> Function()? destinationProvider,
+    Future<ByteData> Function(String key)? loadAsset,
+    Future<bool> Function()? mayInstall,
   }) : _client = client ?? http.Client(),
        _ownsClient = client == null,
        _destinationProvider =
-           destinationProvider ?? AppPaths.getBiographiesPath;
+           destinationProvider ?? AppPaths.getBiographiesPath,
+       _loadAsset = loadAsset ?? rootBundle.load,
+       _mayInstall = mayInstall;
 
   void dispose() {
     _disposed = true;
@@ -76,7 +103,8 @@ class BiographiesDownloader {
       final installed = await installedTag();
       final hasFile = await File(dest).exists();
       if (!force && hasFile && installed == release.tag) return true;
-      await DownloadNetworkPolicy.instance.runResumable(
+      await runDownload(
+        _client,
         () => _download(release, dest),
         checkCancelled: () {
           if (_disposed) throw http.RequestAbortedException();
@@ -99,7 +127,8 @@ class BiographiesDownloader {
     void Function()? checkCancelled,
     void Function()? onWaitingForWifi,
   }) async {
-    await DownloadNetworkPolicy.instance.runResumable(
+    await runDownload(
+      _client,
       () async {
         checkCancelled?.call();
         final bytes = await _fetchAuthorLinks();
@@ -167,22 +196,59 @@ class BiographiesDownloader {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw Exception('GitHub API החזיר ${response.statusCode}');
     }
-    final json = jsonDecode(response.body) as Map<String, dynamic>;
+    return _parseRelease(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  /// ה-releases שבמקור, לשיוך digest מותקן לתג שלו. מדלג על release בלי נכס
+  /// הביוגרפיות. זורק [Exception] בכשל.
+  Future<List<BiographiesRelease>> fetchReleases() async {
+    final releases = <BiographiesRelease>[];
+    for (var page = 1; page <= _maxReleasePages; page++) {
+      final response = await _client
+          .get(
+            Uri.parse('$releasesApi&page=$page'),
+            headers: {'Accept': 'application/vnd.github+json'},
+          )
+          .timeout(_apiTimeout);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception('GitHub API החזיר ${response.statusCode}');
+      }
+      final list = jsonDecode(response.body) as List;
+      for (final json in list) {
+        try {
+          releases.add(_parseRelease(json as Map<String, dynamic>));
+        } catch (_) {
+          continue;
+        }
+      }
+      if (list.length < _releasesPerPage) break;
+    }
+    return releases;
+  }
+
+  static BiographiesRelease _parseRelease(Map<String, dynamic> json) {
     final tag = (json['tag_name'] as String?)?.trim();
     final assets = (json['assets'] as List?) ?? const [];
-    String? url;
+    Map<String, dynamic>? asset;
     for (final a in assets) {
-      final candidate =
-          (a as Map<String, dynamic>)['browser_download_url'] as String?;
-      if (candidate != null && candidate.endsWith(_assetSuffix)) {
-        url = candidate;
+      final candidate = (a as Map<String, dynamic>)['browser_download_url'];
+      if (candidate is String && candidate.endsWith(_assetSuffix)) {
+        asset = a;
         break;
       }
     }
-    if (tag == null || tag.isEmpty || url == null) {
+    if (tag == null || tag.isEmpty || asset == null) {
       throw Exception('לא נמצא נכס biographies-app.json.gz ב-release האחרון');
     }
-    return BiographiesRelease(tag: tag, downloadUrl: Uri.parse(url));
+    return BiographiesRelease(
+      tag: tag,
+      downloadUrl: Uri.parse(asset['browser_download_url'] as String),
+      sha256: switch (asset['digest']) {
+        final String digest when _sha256DigestPattern.hasMatch(digest) =>
+          digest.substring('sha256:'.length).toLowerCase(),
+        _ => null,
+      },
+    );
   }
 
   /// התג המותקן כעת, או `null` אם אין.
@@ -193,9 +259,42 @@ class BiographiesDownloader {
     return tag.isEmpty ? null : tag;
   }
 
-  /// [installedTag] כשהקובץ המקומי עצמו קיים, אחרת `null`.
-  Future<String?> usableInstalledTag() async =>
-      await File(await _destinationProvider()).exists() ? installedTag() : null;
+  /// ה-sha256 של העותק שארוז באפליקציה, או `null` כשאין או שאינו נקרא.
+  Future<String?> bundledContentSha256() =>
+      _assetSha256(BiographiesRepository.bundledAssetKey);
+
+  /// ה-sha256 של קישורי המחברים שארוזים באפליקציה, או `null`.
+  Future<String?> bundledAuthorLinksSha256() =>
+      _assetSha256(AuthorBiographyLinks.assetKey);
+
+  Future<String?> _assetSha256(String key) async {
+    try {
+      final data = await _loadAsset(key);
+      final bytes = data.buffer.asUint8List(
+        data.offsetInBytes,
+        data.lengthInBytes,
+      );
+      return sha256.convert(bytes).toString();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// האם קובץ הביוגרפיות עצמו קיים ואינו ריק.
+  Future<bool> hasUsableFile() async {
+    final file = File(await _destinationProvider());
+    return await file.exists() && await file.length() > 0;
+  }
+
+  /// ה-sha256 של תוכן הביוגרפיות המותקן, כשאין לו תג; `null` בכשל קריאה.
+  Future<String?> installedContentSha256() async {
+    try {
+      final file = File(await _destinationProvider());
+      return (await sha256.bind(file.openRead()).first).toString();
+    } on FileSystemException {
+      return null;
+    }
+  }
 
   /// מוריד אל קובץ `.part` ומשנה שם אטומית, כדי שקובץ חלקי לא ייראה תקין.
   Future<void> _download(BiographiesRelease release, String dest) async {
@@ -220,6 +319,10 @@ class BiographiesDownloader {
       } catch (_) {}
       if (await outFile.exists()) await outFile.delete();
       rethrow;
+    }
+    if (await _mayInstall?.call() == false) {
+      await outFile.delete();
+      throw StateError('superseded by a newer copy');
     }
     await outFile.rename(dest);
   }

@@ -861,7 +861,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
       ? LibraryMessages.mirrorCompanionsUnreadable(message)
       : message;
 
-  /// ההערות עוד נקראות מהכונן, לכן הן יורדות לפני השחרור.
+  /// ההערות עוד נקראות מהכונן, לכן יורדות לפני השחרור, אלא אם הכונן נקטע.
   Future<void> _releaseSourceAfterCompanions(
     Emitter<LibraryUpdateState> emit,
     int opId,
@@ -869,7 +869,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     if (!_releasesSourceAfterCompanions || isClosed || _isStale(opId)) return;
     final tags = (_pendingCompleted ?? state).appliedReleaseTags;
     final fetchNotes = _source.fetchChangesNotes;
-    if (fetchNotes != null && tags.isNotEmpty) {
+    if (fetchNotes != null && tags.isNotEmpty && !_companionsUnreadable) {
       emit(state.copyWith(message: LibraryMessages.mirrorReadingChangesNotes));
       try {
         await fetchNotes(tags);

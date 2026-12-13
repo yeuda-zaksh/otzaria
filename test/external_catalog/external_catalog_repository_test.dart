@@ -6,6 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:otzaria/core/download_http_client.dart';
+import 'package:otzaria/core/download_network_policy.dart';
 import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/data/repository/data_repository.dart';
 import 'package:otzaria/external_catalog/repository/external_catalog_repository.dart';
@@ -316,6 +318,67 @@ void main() {
           File('${repository.databasePath}.download').existsSync(),
           isFalse,
         );
+      });
+
+      group('מדיניות Wi-Fi בלבד בלי Wi-Fi', () {
+        late DownloadNetworkPolicy savedPolicy;
+        late DownloadNetworkPolicy wifiOnly;
+
+        setUp(() {
+          savedPolicy = DownloadNetworkPolicy.instance;
+          wifiOnly = DownloadNetworkPolicy(
+            isAndroid: true,
+            wifiOnlyReader: () => true,
+            wifiChanges: () => const Stream<bool>.empty(),
+          );
+          DownloadNetworkPolicy.instance = wifiOnly;
+        });
+
+        tearDown(() async {
+          DownloadNetworkPolicy.instance = savedPolicy;
+          await wifiOnly.dispose();
+        });
+
+        Future<void> copyExtract(
+          String archivePath,
+          String outputPath, {
+          required int maxOutputBytes,
+          bool Function()? isCancelled,
+          void Function(double)? onProgress,
+        }) async => File(archivePath).copy(outputPath);
+
+        test('מקור מקומי מתקין בלי להמתין', () async {
+          var waited = false;
+          repository = ExternalCatalogRepository(
+            httpClient: _LocalSourceClient(client()),
+            extractZst: copyExtract,
+          );
+
+          await repository
+              .downloadLatestDatabase(onWaitingForWifi: () => waited = true)
+              .timeout(const Duration(seconds: 20));
+
+          expect(waited, isFalse);
+          expect(await repository.getCurrentDatabaseVersion(), 5);
+        });
+
+        test('בקרה: אותו לקוח בלי סימון מקור מקומי ממתין', () async {
+          var waited = false;
+          repository = ExternalCatalogRepository(
+            httpClient: client(),
+            extractZst: copyExtract,
+          );
+
+          await expectLater(
+            repository.downloadLatestDatabase(
+              onWaitingForWifi: () => waited = true,
+              isCancelled: () => waited,
+            ),
+            throwsA(isA<PatchDownloadCancelled>()),
+          );
+
+          expect(waited, isTrue);
+        });
       });
 
       test('כשל בפריסה משאיר את ה-DB הקיים', () async {
@@ -1908,6 +1971,19 @@ void _expectCatalogIntegrity(String target) {
   } finally {
     db.close();
   }
+}
+
+class _LocalSourceClient extends http.BaseClient implements LocalSourceClient {
+  _LocalSourceClient(this._inner);
+
+  final http.Client _inner;
+
+  @override
+  bool get isLocalSource => true;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _inner.send(request);
 }
 
 class _CatalogDataRepository extends DataRepository {

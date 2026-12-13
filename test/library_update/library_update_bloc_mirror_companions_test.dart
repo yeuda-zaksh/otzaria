@@ -251,6 +251,35 @@ void main() {
     expect(completed.sourceReleased, isTrue);
   });
 
+  test('כונן שנקטע בנלווים: ההערות אינן נקראות ממנו והמקור משוחרר', () async {
+    final proceed = Completer<void>()..complete();
+    final fetched = <List<String>>[];
+    late LibraryUpdateBloc bloc;
+    bloc = build(
+      LibraryUpdateSource(
+        library: _ReleasingService(fullPlan),
+        companions: _GatedCompanions(
+          () => bloc.state,
+          proceed,
+          sourceUnreadable: true,
+        ),
+        fetchChangesNotes: (tags) async => fetched.add(tags),
+        fromNetwork: false,
+      ),
+    );
+    addTearDown(bloc.close);
+
+    final waiting = until(bloc, LibraryUpdateStatus.needsFullConfirmation);
+    await startMirror(bloc);
+    await waiting;
+    final done = until(bloc, LibraryUpdateStatus.completed);
+    bloc.add(const ConfirmFullDownload());
+    final completed = await done;
+
+    expect(fetched, isEmpty);
+    expect(completed.sourceReleased, isTrue);
+  });
+
   test('כשל בהורדת ההערות אינו מונע את השחרור', () async {
     final proceed = Completer<void>()..complete();
     late LibraryUpdateBloc bloc;

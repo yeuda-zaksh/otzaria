@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:http/http.dart' as http;
+import 'package:otzaria/core/download_http_client.dart';
 import 'package:otzaria/core/messages/library_messages.dart';
 import 'package:path/path.dart' as p;
 
@@ -12,11 +13,15 @@ import 'library_mirror.dart';
 /// והורדת נכסים, כולל Range ו-If-Range שמנגנון ההמשך של ההורדה נשען עליהם.
 ///
 /// כתובת שאינה במראה מקבלת 404 — הלקוח לעולם אינו פונה לרשת.
-class LibraryMirrorHttpClient extends http.BaseClient {
+class LibraryMirrorHttpClient extends http.BaseClient
+    implements LocalSourceClient {
   LibraryMirrorHttpClient(this.mirror);
 
   final LibraryMirror mirror;
   final _releases = <String, Future<List<Map<String, dynamic>>>>{};
+
+  @override
+  bool get isLocalSource => true;
 
   static const _githubApiHost = 'api.github.com';
   static const _defaultPerPage = 30;

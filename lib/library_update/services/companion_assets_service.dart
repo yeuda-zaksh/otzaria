@@ -1,5 +1,4 @@
 import 'package:otzaria/core/download_http_client.dart';
-import 'package:otzaria/core/download_network_policy.dart';
 import 'package:otzaria/core/error_log_file.dart';
 import 'package:otzaria/core/messages/common_messages.dart';
 
@@ -32,8 +31,9 @@ abstract interface class CompanionItemGate {
   /// זורק [CompanionSourceUnreadable] כשהמקור עצמו אינו נקרא.
   Future<bool> offers(CompanionItem item);
 
-  /// נקרא רק אחרי שפריט שהוצע רץ עד סופו; כשל או ביטול אינם נרשמים.
-  Future<void> settle(CompanionItem item);
+  /// נקרא אחרי שפריט שהוצע רץ, גם אם נכשל או בוטל. זורק
+  /// [CompanionSourceUnreadable] כשהמקור נכשל באמצע הקריאה, גם אם המוריד בלע.
+  Future<void> checkSource(CompanionItem item);
 }
 
 /// המקור (למשל הכונן) לא נקרא — להבדיל מפריט שאינו בו.
@@ -95,8 +95,15 @@ class CompanionAssetsService {
   }) async {
     bool cancelled() => isCancelled?.call() ?? false;
     var libraryChanged = false;
-    Future<T?> gated<T>(CompanionItem item, Future<T> Function() body) =>
-        _gated(item, body, onSourceUnreadable);
+    // מקור שנקטע (כונן שנשלף) מדווח פעם אחת, ואין ממשיכים לקרוא ממנו.
+    var sourceLost = false;
+    Future<T?> gated<T>(CompanionItem item, Future<T> Function() body) async {
+      if (sourceLost) return null;
+      return _gated(item, body, () {
+        sourceLost = true;
+        onSourceUnreadable?.call();
+      });
+    }
 
     try {
       final updated = await gated(
@@ -147,27 +154,43 @@ class CompanionAssetsService {
     return libraryChanged;
   }
 
-  /// מריץ את [body] רק כשהשער מציע את [item], ומדווח לו אחרי ריצה שהסתיימה.
+  /// מריץ את [body] רק כשהשער מציע את [item], ובודק אחריו (גם בכשל) שהמקור
+  /// לא נכשל באמצע הקריאה.
   Future<T?> _gated<T>(
     CompanionItem item,
     Future<T> Function() body,
-    void Function()? onSourceUnreadable,
+    void Function() onSourceUnreadable,
   ) async {
     final gate = _itemGate;
     if (gate == null) return body();
-    try {
-      if (!await gate.offers(item)) return null;
-    } on CompanionSourceUnreadable catch (e, stackTrace) {
-      ErrorLogFile.appendInBackground(
-        title: 'Companion source unreadable ($item)',
-        error: e,
-        stackTrace: stackTrace,
-      );
-      onSourceUnreadable?.call();
+    Future<bool> sourceFailed(Future<void> Function() check) async {
+      try {
+        await check();
+        return false;
+      } on CompanionSourceUnreadable catch (e, stackTrace) {
+        ErrorLogFile.appendInBackground(
+          title: 'Companion source unreadable ($item)',
+          error: e,
+          stackTrace: stackTrace,
+        );
+        onSourceUnreadable();
+        return true;
+      }
+    }
+
+    var offered = false;
+    if (await sourceFailed(() async => offered = await gate.offers(item))) {
       return null;
     }
-    final result = await body();
-    await gate.settle(item);
+    if (!offered) return null;
+    final T result;
+    try {
+      result = await body();
+    } catch (_) {
+      if (await sourceFailed(() => gate.checkSource(item))) return null;
+      rethrow;
+    }
+    await sourceFailed(() => gate.checkSource(item));
     return result;
   }
 
@@ -400,7 +423,8 @@ class CompanionAssetsService {
       connectTimeout: _downloadConnectTimeout,
       stallTimeout: _downloadStallTimeout,
     );
-    await DownloadNetworkPolicy.instance.runResumable(
+    await runDownload(
+      client,
       () => downloader.downloadToFile(
         url: url,
         destPath: destPath,

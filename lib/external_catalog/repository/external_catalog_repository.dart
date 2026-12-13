@@ -1,5 +1,4 @@
 import 'package:otzaria/core/download_http_client.dart';
-import 'package:otzaria/core/download_network_policy.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -923,7 +922,8 @@ class ExternalCatalogRepository {
     bool Function()? isCancelled,
     void Function(int received, int? total)? onProgress,
     VoidCallback? onWaitingForWifi,
-  ) => DownloadNetworkPolicy.instance.runResumable(
+  ) => runDownload(
+    _httpClient,
     () =>
         PatchDownloader(
           decompress: (_) async => null,
