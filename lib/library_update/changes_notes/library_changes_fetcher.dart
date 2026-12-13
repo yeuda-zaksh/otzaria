@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:otzaria/core/download_http_client.dart';
 
 import 'library_changes_store.dart';
 
@@ -67,13 +68,16 @@ class LibraryChangesFetcher {
   }
 
   /// מנסה להוריד כל תג שבתור ומחזיר כמה נשמרו. לעולם אינו זורק.
-  Future<int> fetchQueued() {
-    final next = _fetches.then((_) => _fetchQueued());
+  Future<int> fetchQueued() => fetchQueuedThrough(_clientFactory);
+
+  /// כמו [fetchQueued], דרך לקוח אחר — למשל המראה שבכונן.
+  Future<int> fetchQueuedThrough(http.Client Function() clientFactory) {
+    final next = _fetches.then((_) => _fetchQueued(clientFactory));
     _fetches = next.then<void>((_) {}, onError: (_) {});
     return next;
   }
 
-  Future<int> _fetchQueued() async {
+  Future<int> _fetchQueued(http.Client Function() clientFactory) async {
     final Map<String, DateTime> queue;
     try {
       queue = await store.readFetchQueue();
@@ -85,7 +89,7 @@ class LibraryChangesFetcher {
     final initialTags = queue.keys.toSet();
     final now = _now();
     var saved = 0;
-    final client = _clientFactory();
+    final client = clientFactory();
     try {
       for (final tag in queue.keys.toList()) {
         if (now.difference(queue[tag]!) > giveUpAfter) {
@@ -97,7 +101,9 @@ class LibraryChangesFetcher {
             queue.remove(tag);
             continue;
           }
-          final response = await client.get(assetUrl(tag)).timeout(timeout);
+          final response = await client
+              .get(assetUrl(tag))
+              .timeout(callerTimeout(client, timeout));
           if (response.statusCode != 200) continue;
           final bytes = response.bodyBytes;
           if (bytes.length > _maxAssetBytes) {
@@ -112,6 +118,8 @@ class LibraryChangesFetcher {
           queue.remove(tag);
         } catch (e) {
           debugPrint('[LibraryChanges] $tag failed: $e');
+          // כונן שנכשל או נתקע לא יתאושש בתג הבא, ותקיעה לכל תג תעכב את השחרור.
+          if (isLocalSourceClient(client)) break;
         }
       }
     } finally {
