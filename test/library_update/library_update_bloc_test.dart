@@ -409,6 +409,7 @@ class _FakeCompanionService extends CompanionAssetsService {
     bool Function()? isCancelled,
     String? libraryReleaseTag,
     void Function()? onSourceUnreadable,
+    void Function(String message)? onItemFailed,
   }) async {
     calls++;
     if (throwOnRun) throw Exception('companion failed');
@@ -432,6 +433,7 @@ class _GatedCompanionService extends CompanionAssetsService {
     bool Function()? isCancelled,
     String? libraryReleaseTag,
     void Function()? onSourceUnreadable,
+    void Function(String message)? onItemFailed,
   }) async {
     onStatus?.call(
       'מוריד את התלמוד הבבלי',
@@ -457,6 +459,7 @@ class _RaceCompanionService extends CompanionAssetsService {
     bool Function()? isCancelled,
     String? libraryReleaseTag,
     void Function()? onSourceUnreadable,
+    void Function(String message)? onItemFailed,
   }) async {
     calls++;
     if (calls == 1) {

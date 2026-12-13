@@ -1,12 +1,18 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/core/messages/library_messages.dart';
+import 'package:otzaria/external_catalog/repository/external_catalog_repository.dart';
 import 'package:otzaria/library_update/bloc/library_update_bloc.dart';
 import 'package:otzaria/library_update/mirror/library_mirror.dart';
+import 'package:otzaria/library_update/mirror/library_mirror_companions.dart';
+import 'package:otzaria/library_update/mirror/mirror_companion_delivery_store.dart';
 import 'package:otzaria/library_update/repository/library_update_repository.dart';
 import 'package:otzaria/library_update/repository/library_update_source.dart';
 import 'package:otzaria/library_update/services/companion_assets_service.dart';
+import 'package:otzaria/search/magic_dictionary_downloader.dart';
+import 'package:otzaria/tools/biographies/data/biographies_downloader.dart';
 import 'package:seforim_library_updater/seforim_library_updater.dart';
 
 final _mirror = LibraryMirror.parse('mirror-root', {
@@ -99,6 +105,7 @@ class _GatedCompanions extends CompanionAssetsService {
     bool Function()? isCancelled,
     String? libraryReleaseTag,
     void Function()? onSourceUnreadable,
+    void Function(String message)? onItemFailed,
   }) async {
     started.complete();
     onStatus?.call('בודק מילון חיפוש', CompanionAssetPhase.checking);
@@ -110,6 +117,50 @@ class _GatedCompanions extends CompanionAssetsService {
     if (sourceUnreadable) onSourceUnreadable?.call();
     return false;
   }
+}
+
+/// נלווים שאינם עושים דבר, כדי שרק עדכון הוקטורים יפעל בשירות האמיתי.
+class _QuietCatalog extends ExternalCatalogRepository {
+  @override
+  Future<bool> databaseExists() async => true;
+
+  @override
+  Future<bool> updateDatabaseIfNeeded({
+    void Function()? onUpdateAvailable,
+    bool Function()? isCancelled,
+    void Function(int received, int? total)? onDownloadProgress,
+    void Function(double)? onExtractionProgress,
+    void Function()? onWaitingForWifi,
+  }) async => false;
+}
+
+class _QuietDictionary extends MagicDictionaryDownloader {
+  _QuietDictionary() : super(destinationProvider: () async => 'unused');
+
+  @override
+  Future<bool> ensureLatest({
+    void Function(double progress)? onProgress,
+    bool force = false,
+    void Function()? checkCancelled,
+    void Function()? onWaitingForWifi,
+  }) async => false;
+}
+
+class _QuietBiographies extends BiographiesDownloader {
+  _QuietBiographies() : super(destinationProvider: () async => 'unused');
+
+  @override
+  Future<bool> ensureLatest({
+    bool force = false,
+    void Function()? checkCancelled,
+    void Function()? onWaitingForWifi,
+  }) async => false;
+
+  @override
+  Future<void> refreshAuthorLinks({
+    void Function()? checkCancelled,
+    void Function()? onWaitingForWifi,
+  }) async {}
 }
 
 void main() {
@@ -193,6 +244,117 @@ void main() {
           .every((s) => s.status != LibraryUpdateStatus.idle),
       isTrue,
     );
+  });
+
+  group('עדכון החיפוש החכם מהכונן דרך שער המראה', () {
+    late Directory work;
+    setUp(() => work = Directory.systemTemp.createTempSync('bloc_semantic_'));
+    tearDown(() => work.deleteSync(recursive: true));
+
+    /// שירות נלווים עם השער האמיתי, שרק הוקטורים מוצעים בו.
+    CompanionAssetsService gated(CompanionSemanticVectorsRun run) =>
+        CompanionAssetsService(
+          catalogRepository: _QuietCatalog.new,
+          dictionaryFactory: _QuietDictionary.new,
+          biographiesFactory: _QuietBiographies.new,
+          invalidateExternalBooksCache: () {},
+          semanticVectorsFromMirror: run,
+          itemGate: MirrorCompanionGate(
+            deliveries: MirrorCompanionDeliveryStore(
+              dataRootProvider: () async => work.path,
+            ),
+            probes: {
+              CompanionItem.semanticVectors: MirrorCompanionProbe(
+                onMirror: () async =>
+                    const CompanionMarker(tag: 'vectors-v3', digest: 'd3'),
+                installed: () async => 'vectors-v2',
+              ),
+            },
+          ),
+        );
+
+    test('הכונן משוחרר רק אחרי שהעדכון הסתיים', () async {
+      final proceed = Completer<void>();
+      final started = Completer<void>();
+      var finished = false;
+      final companions = gated(({
+        onStatus,
+        onDownloadProgress,
+        required isCancelled,
+      }) async {
+        onStatus?.call(
+          LibraryMessages.mirrorSemanticInstalling,
+          CompanionAssetPhase.applying,
+        );
+        started.complete();
+        await proceed.future;
+        finished = true;
+      });
+      final bloc = build(
+        LibraryUpdateSource(
+          library: _ReleasingService(deltaPlan),
+          companions: companions,
+          fromNetwork: false,
+        ),
+      );
+      addTearDown(bloc.close);
+      final states = <LibraryUpdateState>[];
+      final subscription = bloc.stream.listen(states.add);
+      addTearDown(subscription.cancel);
+
+      final done = until(bloc, LibraryUpdateStatus.completed);
+      await startMirror(bloc);
+      await started.future.timeout(const Duration(seconds: 5));
+      await pumpEventQueue();
+      expect(finished, isFalse);
+      expect(bloc.state.sourceReleased, isFalse);
+      expect(states.any((s) => s.sourceReleased), isFalse);
+      expect(
+        states.any(
+          (s) => s.message == LibraryMessages.mirrorSemanticInstalling,
+        ),
+        isTrue,
+      );
+
+      proceed.complete();
+      final completed = await done;
+
+      expect(finished, isTrue);
+      expect(completed.sourceReleased, isTrue);
+    });
+
+    test('כשל בעדכון: ההודעה נשארת בסיכום הסופי', () async {
+      final companions = gated(({
+        onStatus,
+        onDownloadProgress,
+        required isCancelled,
+      }) async {
+        throw const CompanionItemFailed(
+          LibraryMessages.mirrorSemanticIncompatible,
+          'engine skipped',
+        );
+      });
+      final bloc = build(
+        LibraryUpdateSource(
+          library: _ReleasingService(nonePlan),
+          companions: companions,
+          fromNetwork: false,
+        ),
+      );
+      addTearDown(bloc.close);
+
+      final done = until(bloc, LibraryUpdateStatus.completed);
+      await startMirror(bloc);
+      final completed = await done;
+
+      expect(
+        completed.message,
+        LibraryMessages.withCompanionFailure(
+          'הספרייה מעודכנת',
+          LibraryMessages.mirrorSemanticIncompatible,
+        ),
+      );
+    });
   });
 
   test('בלי שינוי בספרייה: משוחרר אחרי הנלווים, לפני up-to-date', () async {

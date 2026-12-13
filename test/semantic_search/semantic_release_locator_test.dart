@@ -79,6 +79,7 @@ class _Server {
   String? assetDigest;
   bool noAssetDigest = false;
   String manifest = _manifest;
+  String segmentAssetName = _segmentName;
 
   /// מניפסט `vectors-qa491-windows-<תג>`; `null` = לא פורסם.
   String? windowsManifest;
@@ -123,7 +124,7 @@ class _Server {
           },
           {
             'id': 8,
-            'name': _segmentName,
+            'name': segmentAssetName,
             'browser_download_url': _segmentUrl,
           },
           {'id': 9, 'name': 'gates.json', 'browser_download_url': 'x'},
@@ -166,6 +167,40 @@ class _Server {
 }
 
 void main() {
+  group('שם קובץ במניפסט נכנס לנתיב ההורדה ולכן נדחה כשאינו שם פשוט', () {
+    for (final name in [
+      '../../evil.oxv.zst',
+      '..',
+      '.',
+      '',
+      'dir/seg.oxv.zst',
+      r'dir\seg.oxv.zst',
+      r'C:seg.oxv.zst',
+      '/abs.oxv.zst',
+    ]) {
+      test('"$name"', () async {
+        final server = _Server()
+          ..manifest = _manifestFor(segmentName: name)
+          ..segmentAssetName = name;
+        final locator = SemanticVectorsReleaseLocator(
+          clientFactory: server.client,
+          apiBase: _api,
+        );
+
+        await expectLater(
+          locator.findForLibraryVersion(30, candidates: _anchorOnly),
+          throwsA(
+            isA<SemanticFailure>().having(
+              (f) => f.kind,
+              'kind',
+              SemanticFailureKind.releaseMalformed,
+            ),
+          ),
+        );
+      });
+    }
+  });
+
   test('מוצא את vectors-qa491-<תג> לפי התג ולא דרך releases/latest', () async {
     final server = _Server();
     final locator = SemanticVectorsReleaseLocator(
@@ -518,14 +553,12 @@ void main() {
       test(
         'מבנה segment שגוי בחלונות מאפשר נפילה לסט הישן ($segment)',
         () async {
-          final manifest =
-              jsonDecode(
-                    _manifestFor(
-                      chunking: _windowsChunking,
-                      segmentName: _windowsSegmentName,
-                    ),
-                  )
-                  as Map<String, dynamic>;
+          final manifest = jsonDecode(
+            _manifestFor(
+              chunking: _windowsChunking,
+              segmentName: _windowsSegmentName,
+            ),
+          ) as Map<String, dynamic>;
           manifest['segment'] = segment;
           final server = _Server()..windowsManifest = jsonEncode(manifest);
 
