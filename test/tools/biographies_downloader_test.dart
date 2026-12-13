@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -38,14 +41,15 @@ void main() {
   });
 
   BiographiesDownloader downloader(
-    Stream<List<int>> Function() assetBody,
-  ) => BiographiesDownloader(
+    Stream<List<int>> Function() assetBody, {
+    String? release,
+  }) => BiographiesDownloader(
     destinationProvider: () async => dest,
     client: MockClient.streaming((request, _) async {
       final url = request.url.toString();
       if (url == BiographiesDownloader.latestReleaseApi) {
         return http.StreamedResponse(
-          Stream.value(utf8.encode(releaseJson)),
+          Stream.value(utf8.encode(release ?? releaseJson)),
           200,
         );
       }
@@ -193,4 +197,97 @@ void main() {
     expect(await File(dest).exists(), isFalse);
     expect(await File('$dest.part').exists(), isFalse);
   });
+
+  String releaseWithDigest(List<int> content) => jsonEncode({
+    'tag_name': 'bio-3',
+    'assets': [
+      {
+        'browser_download_url': 'https://example.com/a/biographies-app.json.gz',
+        'digest': 'sha256:${sha256.convert(content)}',
+      },
+    ],
+  });
+
+  test(
+    'a file that does not match the release digest is not installed',
+    () async {
+      await File(dest).writeAsBytes([1]);
+      await File('$dest.version').writeAsString('bio-1');
+
+      final ok = await downloader(
+        () => Stream.value([9, 9]),
+        release: releaseWithDigest([7, 7]),
+      ).ensureLatest();
+
+      expect(ok, isTrue);
+      expect(await File(dest).readAsBytes(), [1]);
+      expect(await File('$dest.version').readAsString(), 'bio-1');
+      expect(await File('$dest.part').exists(), isFalse);
+    },
+  );
+
+  test('a matching digest installs the file', () async {
+    final ok = await downloader(
+      () => Stream.value([7, 7]),
+      release: releaseWithDigest([7, 7]),
+    ).ensureLatest();
+
+    expect(ok, isTrue);
+    expect(await File(dest).readAsBytes(), [7, 7]);
+    expect(await File('$dest.version').readAsString(), 'bio-3');
+  });
+
+  test(
+    'new content never keeps the old marker when writing the marker fails',
+    () async {
+      await File(dest).writeAsBytes([1]);
+      await File('$dest.version').writeAsString('bio-1');
+
+      final ok = await IOOverrides.runZoned(
+        () => downloader(
+          () => Stream.value([3, 3]),
+          release: releaseWithDigest([3, 3]),
+        ).ensureLatest(),
+        createFile: (path) => path == '$dest.version'
+            ? _UnwritableFile(path)
+            : Zone.root.run(() => File(path)),
+      );
+
+      expect(ok, isTrue);
+      expect(await File(dest).readAsBytes(), [3, 3]);
+      expect(await File('$dest.version').exists(), isFalse);
+    },
+  );
+}
+
+/// סימון גרסה שהכתיבה אליו נכשלת, כמו קריסה בין ההחלפה לסימון.
+class _UnwritableFile implements File {
+  _UnwritableFile(String path) : _file = Zone.root.run(() => File(path));
+
+  final File _file;
+
+  @override
+  String get path => _file.path;
+
+  @override
+  Future<bool> exists() => _file.exists();
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) =>
+      _file.delete(recursive: recursive);
+
+  @override
+  Future<String> readAsString({Encoding encoding = utf8}) =>
+      _file.readAsString(encoding: encoding);
+
+  @override
+  Future<File> writeAsString(
+    String contents, {
+    FileMode mode = FileMode.write,
+    Encoding encoding = utf8,
+    bool flush = false,
+  }) async => throw FileSystemException('disk full', path);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
