@@ -1,5 +1,4 @@
 import 'package:otzaria/core/download_http_client.dart';
-import 'package:otzaria/core/download_network_policy.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -67,7 +66,7 @@ class ExternalCatalogRepository {
     if (maxOutputBytes <= 0 || maxDownloadBytes <= 0) {
       throw ArgumentError('Catalog size limits must be positive');
     }
-    HttpClientRegistry.register(_httpClient.close);
+    if (httpClient == null) HttpClientRegistry.register(_httpClient.close);
   }
 
   /// מחזיר את נתיב קובץ ה-DB של הקטלוגים.
@@ -320,7 +319,7 @@ class ExternalCatalogRepository {
     VoidCallback? onWaitingForWifi,
   }) async {
     _checkCancelled(isCancelled);
-    await _recoverInterruptedInstall();
+    await recoverInterruptedInstall();
     if (!await databaseExists()) {
       return false;
     }
@@ -383,7 +382,7 @@ class ExternalCatalogRepository {
     VoidCallback? onWaitingForWifi,
   }) async {
     _checkCancelled(isCancelled);
-    await _recoverInterruptedInstall();
+    await recoverInterruptedInstall();
     final release = await _fetchLatestReleaseInfo();
     int? version;
     try {
@@ -401,7 +400,8 @@ class ExternalCatalogRepository {
     );
   }
 
-  Future<void> _recoverInterruptedInstall() async {
+  /// משחזר התקנה שנקטעה, כדי שההחלטה אם להוריד תשווה מול הקטלוג ששוחזר.
+  Future<void> recoverInterruptedInstall() async {
     final destination = databasePath;
     if (!Directory(_catalogBackupPath(destination)).existsSync() &&
         !File('$destination.bak').existsSync()) {
@@ -892,7 +892,7 @@ class ExternalCatalogRepository {
             'X-GitHub-Api-Version': '2022-11-28',
           },
         )
-        .timeout(apiTimeout);
+        .timeout(callerTimeout(_httpClient, apiTimeout));
 
     if (response.statusCode != 200) {
       throw Exception(
@@ -923,7 +923,8 @@ class ExternalCatalogRepository {
     bool Function()? isCancelled,
     void Function(int received, int? total)? onProgress,
     VoidCallback? onWaitingForWifi,
-  ) => DownloadNetworkPolicy.instance.runResumable(
+  ) => runDownload(
+    _httpClient,
     () =>
         PatchDownloader(
           decompress: (_) async => null,
@@ -931,8 +932,8 @@ class ExternalCatalogRepository {
             createDownloadClient(_httpClient),
             maxDownloadBytes,
           ),
-          connectTimeout: apiTimeout,
-          stallTimeout: downloadTimeout,
+          connectTimeout: callerTimeout(_httpClient, apiTimeout),
+          stallTimeout: callerTimeout(_httpClient, downloadTimeout),
         ).downloadToFile(
           url: asset.downloadUrl,
           destPath: outputPath,
@@ -952,7 +953,7 @@ class ExternalCatalogRepository {
   Future<String> _downloadTextAsset(String downloadUrl) async {
     final response = await _httpClient
         .get(Uri.parse(downloadUrl))
-        .timeout(apiTimeout);
+        .timeout(callerTimeout(_httpClient, apiTimeout));
     if (response.statusCode != 200) {
       throw Exception(
         'שגיאה בהורדת קובץ הגרסה של הקטלוגים: ${response.statusCode}',
