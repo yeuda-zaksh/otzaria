@@ -92,6 +92,11 @@ class _AbsentOnMirror implements Exception {
 class MirrorReadMonitor {
   Object? _failure;
   Uri? _failureUrl;
+  int _started = 0;
+  int _startedAtFailure = 0;
+
+  /// מספר סידורי לבקשה שמתחילה, עבור [completed].
+  int begin() => ++_started;
 
   void clear() {
     _failure = null;
@@ -108,12 +113,16 @@ class MirrorReadMonitor {
     if (isDriveFailure(error) && _failure == null) {
       _failure = error;
       _failureUrl = url;
+      _startedAtFailure = _started;
     }
   }
 
-  /// בקשה חוזרת לאותה כתובת שהסתיימה במלואה מבטלת את הכשל שנרשם לה.
-  void completed(Uri url) {
-    if (_failure != null && _failureUrl == url) clear();
+  /// בקשה חוזרת לאותה כתובת שהסתיימה במלואה מבטלת את הכשל שנרשם לה. טווח
+  /// מקביל שהחל לפני הכשל אינו מוכיח שהכונן התאושש.
+  void completed(Uri url, int request) {
+    if (_failure != null && _failureUrl == url && request > _startedAtFailure) {
+      clear();
+    }
   }
 
   static bool isDriveFailure(Object error) =>
@@ -142,6 +151,7 @@ class MirrorReadClient extends http.BaseClient implements LocalSourceClient {
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final url = request.url;
+    final ticket = _monitor.begin();
     final http.StreamedResponse response;
     try {
       response = await _inner.send(request).timeout(readTimeout);
@@ -160,7 +170,7 @@ class MirrorReadClient extends http.BaseClient implements LocalSourceClient {
                 sink.addError(error, stackTrace);
               },
               handleDone: (sink) {
-                if (complete) _monitor.completed(url);
+                if (complete) _monitor.completed(url, ticket);
                 sink.close();
               },
             ),
@@ -181,10 +191,9 @@ class MirrorReadClient extends http.BaseClient implements LocalSourceClient {
 class MirrorCompanionGate implements CompanionItemGate {
   MirrorCompanionGate({
     required this._probes,
-    MirrorReadMonitor? monitor,
-    Future<bool> Function()? catalogReadable,
-  }) : _monitor = monitor,
-       _catalogReadable = catalogReadable;
+    this._monitor,
+    this._catalogReadable,
+  });
 
   final Map<CompanionItem, MirrorCompanionProbe> _probes;
   final MirrorReadMonitor? _monitor;

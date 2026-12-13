@@ -1154,17 +1154,19 @@ void main() {
       addDictionary();
       installDictionary('v0.1');
       var unreadable = 0;
+      var stalled = 0;
 
       await service(
         readTimeout: quick,
-        wrap: (mirror) => _FaultyClient(
-          mirror,
-          (r) => r.url.path.contains('SeforimMagicIndexer')
-              ? Completer<http.StreamedResponse>().future
-              : null,
-        ),
+        wrap: (mirror) => _FaultyClient(mirror, (r) {
+          if (!r.url.path.contains('SeforimMagicIndexer')) return null;
+          stalled++;
+          return Completer<http.StreamedResponse>().future;
+        }),
       ).verifyAndUpdate(onSourceUnreadable: () => unreadable++);
 
+      // הדיווח בא מהבקשה התקועה, לא מקריאה קודמת שחרגה מהזמן.
+      expect(stalled, 1);
       expect(unreadable, 1);
       expect(readFile(dictionaryPath()), 'old');
     });
@@ -1172,24 +1174,25 @@ void main() {
     test('גוף ההורדה נתקע: מדווח פעם אחת גם כשהמוריד בולע', () async {
       addDictionary();
       var unreadable = 0;
+      var stalled = 0;
 
       await service(
         readTimeout: quick,
-        wrap: (mirror) => _FaultyClient(
-          mirror,
-          (r) => r.url.path.endsWith('/$_dictionaryName')
-              ? Future.value(
-                  http.StreamedResponse(
-                    Completer<List<int>>().future.asStream(),
-                    200,
-                    contentLength: dictionaryBytes.length,
-                    request: r,
-                  ),
-                )
-              : null,
-        ),
+        wrap: (mirror) => _FaultyClient(mirror, (r) {
+          if (!r.url.path.endsWith('/$_dictionaryName')) return null;
+          stalled++;
+          return Future.value(
+            http.StreamedResponse(
+              Completer<List<int>>().future.asStream(),
+              200,
+              contentLength: dictionaryBytes.length,
+              request: r,
+            ),
+          );
+        }),
       ).verifyAndUpdate(onSourceUnreadable: () => unreadable++);
 
+      expect(stalled, 1);
       expect(unreadable, 1);
       expect(File(dictionaryPath()).existsSync(), isFalse);
     });
@@ -1232,6 +1235,40 @@ void main() {
         client.get(Uri.parse(_dictionaryUrl)),
         throwsA(isA<FileSystemException>()),
       );
+
+      expect(monitor.take(), isA<FileSystemException>());
+    });
+
+    test('טווח מקביל שהחל לפני הכשל ומסתיים אחריו אינו מבטל אותו', () async {
+      addDictionary();
+      final monitor = MirrorReadMonitor();
+      final earlierBody = StreamController<List<int>>();
+      var calls = 0;
+      final faulty = _FaultyClient(
+        LibraryMirrorHttpClient(drive.build()),
+        (r) => switch (calls++) {
+          0 => Future.value(
+            http.StreamedResponse(earlierBody.stream, 206, request: r),
+          ),
+          1 => Future.value(
+            http.StreamedResponse(
+              Stream<List<int>>.error(const FileSystemException('cut')),
+              206,
+              request: r,
+            ),
+          ),
+          _ => null,
+        },
+      );
+      final client = MirrorReadClient(faulty, monitor);
+      final url = Uri.parse(_dictionaryUrl);
+
+      final earlier = client.get(url);
+      await expectLater(client.get(url), throwsA(isA<FileSystemException>()));
+      earlierBody
+        ..add([1])
+        ..close();
+      expect((await earlier).statusCode, 206);
 
       expect(monitor.take(), isA<FileSystemException>());
     });
