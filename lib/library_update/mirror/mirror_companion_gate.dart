@@ -209,11 +209,16 @@ Future<bool> shouldOffer({
 class MirrorCompanionGate implements CompanionItemGate {
   MirrorCompanionGate({
     required this._probes,
+    this._provenOffers = const {},
     this._monitor,
     this._catalogReadable,
   });
 
   final Map<CompanionItem, MirrorCompanionProbe> _probes;
+
+  /// פריטים שההצעה שלהם מוכרעת בהוכחת גרסה משלהם ולא לפי היסטוריית releases;
+  /// `null` — אין מה להציע.
+  final Map<CompanionItem, Future<CompanionMarker?> Function()> _provenOffers;
   final MirrorReadMonitor? _monitor;
   final Future<bool> Function()? _catalogReadable;
   final _offered = <CompanionItem, CompanionMarker>{};
@@ -255,6 +260,12 @@ class MirrorCompanionGate implements CompanionItemGate {
   }
 
   Future<bool> _decide(CompanionItem item) async {
+    final proven = _provenOffers[item];
+    if (proven != null) {
+      final marker = await _readDrive(item, proven);
+      if (marker != null) _offered[item] = marker;
+      return marker != null;
+    }
     final probe = _probes[item];
     if (probe == null) return _offersWithoutProbe(item);
     final mirror = await _readDrive(item, probe.onMirror);
@@ -422,6 +433,10 @@ class MirrorCompanionGate implements CompanionItemGate {
     try {
       return await read();
     } on http.RequestAbortedException {
+      rethrow;
+    } on CompanionSourceUnreadable {
+      rethrow;
+    } on CompanionItemFailed {
       rethrow;
     } on CompanionAbsentOnMirror {
       return null;

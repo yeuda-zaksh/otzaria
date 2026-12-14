@@ -52,6 +52,7 @@ class _GatedCompanions extends CompanionAssetsService {
     bool Function()? isCancelled,
     String? libraryReleaseTag,
     void Function()? onSourceUnreadable,
+    void Function(String message)? onItemFailed,
   }) async {
     started.complete();
     onStatus?.call('בודק מילון חיפוש', phase);
@@ -792,6 +793,7 @@ class _ExclusiveCompanions extends CompanionAssetsService {
     bool Function()? isCancelled,
     String? libraryReleaseTag,
     void Function()? onSourceUnreadable,
+    void Function(String message)? onItemFailed,
   }) async {
     activity[0]++;
     if (activity[0] > activity[1]) activity[1] = activity[0];

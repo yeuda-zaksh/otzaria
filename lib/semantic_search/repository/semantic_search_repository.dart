@@ -12,6 +12,10 @@ import 'package:otzaria/settings/engine/app_settings_store.dart';
 import 'package:http/http.dart' as http;
 import 'package:otzaria/data/constants/database_constants.dart';
 import 'package:otzaria/data/data_providers/tantivy_data_provider.dart';
+import 'package:otzaria/core/messages/library_messages.dart';
+import 'package:otzaria/library_update/mirror/library_mirror.dart';
+import 'package:otzaria/library_update/mirror/mirror_companion_gate.dart'
+    show logCompanionGateIssue;
 import 'package:otzaria/library_update/services/companion_assets_service.dart';
 import 'package:otzaria/library_update/services/github_rate_limit.dart';
 import 'package:otzaria/search/search_engine_gateway.dart'
@@ -31,6 +35,8 @@ import 'package:otzaria/semantic_search/models/semantic_vectors_release.dart';
 import 'package:otzaria/semantic_search/onnx_runtime_locator.dart';
 import 'package:otzaria/semantic_search/repository/semantic_data_ownership.dart';
 import 'package:otzaria/semantic_search/repository/semantic_download_client.dart';
+import 'package:otzaria/semantic_search/repository/semantic_drive_files.dart';
+import 'package:otzaria/semantic_search/repository/semantic_mirror_source.dart';
 import 'package:otzaria/semantic_search/repository/semantic_catalog_store.dart';
 import 'package:otzaria/semantic_search/models/semantic_model_catalog.dart';
 import 'package:otzaria/semantic_search/repository/semantic_platform_support.dart';
@@ -41,6 +47,7 @@ import 'package:otzaria/semantic_search/services/semantic_data_failure_log.dart'
 import 'package:otzaria/services/data_collection_service.dart';
 import 'package:otzaria/settings/engine/settings_repository.dart';
 import 'package:otzaria/utils/file/disk_free_space.dart';
+import 'package:otzaria/utils/file/atomic_text_write.dart';
 import 'package:otzaria/utils/file/native_sha256.dart';
 import 'package:otzaria/utils/file/zip_entry_io.dart';
 import 'package:otzaria_search_engine/otzaria_search_engine.dart'
@@ -55,6 +62,8 @@ import 'package:otzaria_search_engine/otzaria_search_engine.dart'
 import 'package:path/path.dart' as p;
 import 'package:seforim_library_updater/seforim_library_updater.dart'
     show PatchDownloadCancelled, PatchDownloadException, PatchNetworkException;
+
+part 'semantic_mirror_update.dart';
 
 /// בתיקיית הוקטורים: ה-identity digest של סט ממשפחת החלונות.
 const String kSemanticWindowsIdentityFileName = '.otzaria-windows-identity';
@@ -1781,9 +1790,10 @@ class SemanticSearchRepository {
     if (family == SemanticVectorsFamily.windows &&
         release.identityDigest.isNotEmpty) {
       await markSemanticDirectory(paths.vectorsDirectory);
-      await File(
-        _windowsIdentityFile(paths),
-      ).writeAsString(release.identityDigest, flush: true);
+      await writeTextAtomically(
+        File(_windowsIdentityFile(paths)),
+        release.identityDigest,
+      );
     }
     // איחוד או פינוי שהתחילו בזמן ההורדה (אחרי חימום) תופסים את הסט.
     await _stopCompaction();
