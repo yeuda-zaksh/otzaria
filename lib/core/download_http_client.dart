@@ -3,13 +3,102 @@ import 'dart:async';
 import 'package:http/http.dart' as http;
 import 'package:otzaria/core/download_network_policy.dart';
 
+/// לקוח שעונה ממקור מקומי (כונן) ואינו פונה לרשת: מדיניות ההורדה (Wi-Fi
+/// בלבד וכד') אינה חלה עליו, והוא חותך ומדווח בעצמו קריאה תקועה.
+abstract interface class LocalSourceClient {
+  bool get isLocalSource;
+}
+
+bool isLocalSourceClient(Object? client) =>
+    client is LocalSourceClient && client.isLocalSource;
+
+/// התקרה של הקורא לבקשה דרך [client]. מקור מקומי חותך קריאה תקועה בעצמו;
+/// תקרה מתחרה הייתה נוטשת את הקריאה בלי דיווח, ולכן שם היא אינה חלה.
+Duration callerTimeout(http.Client client, Duration network) =>
+    isLocalSourceClient(client) ? _sourceOwnsTimeout : network;
+
+const _sourceOwnsTimeout = Duration(days: 1);
+
+/// ההשהיות לניסיון חוזר אחרי קטיעה. ברשת קטיעה חולפת; במקור מקומי תקיעה
+/// או ניתוק נשארים, וניסיון חוזר רק מעכב את שחרור הכונן.
+List<Duration> retryDelays(http.Client client, List<Duration> network) =>
+    isLocalSourceClient(client) ? const [] : network;
+
 /// לקוחות נפרדים נשארים בבעלות הקוראים; אין client גלובלי שנסגר בטעות.
 http.Client createDownloadClient([http.Client? inner]) {
   final client = inner ?? http.Client();
   final policy = DownloadNetworkPolicy.instance;
-  return policy.isSupported
+  return policy.isSupported && !isLocalSourceClient(client)
       ? DownloadHttpClient(client, policy: policy)
       : client;
+}
+
+/// כמו [DownloadNetworkPolicy.runResumable], אבל מקור מקומי רץ ישר בלי
+/// להמתין ל-Wi-Fi.
+Future<T> runDownload<T>(
+  http.Client? client,
+  Future<T> Function() download, {
+  void Function()? checkCancelled,
+  void Function()? onWaiting,
+}) => isLocalSourceClient(client)
+    ? download()
+    : DownloadNetworkPolicy.instance.runResumable<T>(
+        download,
+        checkCancelled: checkCancelled,
+        onWaiting: onWaiting,
+      );
+
+/// [triggered] מסתיים כש-[isCancelled] הופך `true`, ומשמש כ-`abortTrigger` של
+/// בקשות פתוחות; קוטע גם בקשה תקועה. [dispose] עוצר את הבדיקה.
+class CancelWatch {
+  CancelWatch(
+    bool Function()? isCancelled, {
+    Duration interval = const Duration(milliseconds: 100),
+  }) {
+    if (isCancelled == null) return;
+    _timer = Timer.periodic(interval, (_) {
+      if (!isCancelled()) return;
+      _signal.complete();
+      dispose();
+    });
+  }
+
+  /// כמו [CancelWatch.new], כש-[checkCancelled] זורק כשהריצה בוטלה.
+  CancelWatch.fromCheck(void Function()? checkCancelled)
+    : this(
+        checkCancelled == null
+            ? null
+            : () {
+                try {
+                  checkCancelled();
+                  return false;
+                } catch (_) {
+                  return true;
+                }
+              },
+      );
+
+  final _signal = Completer<void>();
+  Timer? _timer;
+
+  Future<void> get triggered => _signal.future;
+
+  void dispose() {
+    _timer?.cancel();
+    _timer = null;
+  }
+}
+
+/// GET שנקטע (ב-[http.RequestAbortedException]) כש-[abortTrigger] מסתיים.
+Future<http.Response> getAbortable(
+  http.Client client,
+  Uri url, {
+  Map<String, String>? headers,
+  Future<void>? abortTrigger,
+}) async {
+  final request = http.AbortableRequest('GET', url, abortTrigger: abortTrigger)
+    ..headers.addAll(headers ?? const {});
+  return http.Response.fromStream(await client.send(request));
 }
 
 /// אוכף גם בקשות חוזרות ומפסיק גוף פתוח כשהרשת כבר אינה מותרת.

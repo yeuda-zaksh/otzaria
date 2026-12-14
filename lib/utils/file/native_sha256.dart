@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 import 'package:ffi/ffi.dart';
@@ -23,6 +24,14 @@ Future<String> sha256OfFileFast(
   }
   return _hashFile(path, native);
 }
+
+/// כמו [sha256OfFileFast], ב-isolate נפרד, כדי שקובץ גדול לא יחסום את ה-UI.
+Future<String> sha256OfFileInIsolate(String path) =>
+    Isolate.run(() => sha256OfFileFast(path));
+
+/// SHA-256 של [bytes] ב-isolate נפרד, כדי שחבילה גדולה לא תחסום את ה-UI.
+Future<String> sha256OfBytesInIsolate(List<int> bytes) =>
+    Isolate.run(() => sha256.convert(bytes).toString());
 
 NativeSha256 Function()? get _platformNative {
   if (Platform.isWindows) return _bcrypt;
