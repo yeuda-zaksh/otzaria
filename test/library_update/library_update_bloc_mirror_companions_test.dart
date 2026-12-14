@@ -29,6 +29,7 @@ class _GatedCompanions extends CompanionAssetsService {
     this.proceed, {
     this.error,
     this.sourceUnreadable = false,
+    this.itemFailures = const [],
     this.changed = false,
     this.phase = CompanionAssetPhase.checking,
   });
@@ -42,6 +43,9 @@ class _GatedCompanions extends CompanionAssetsService {
   /// התוצאה: `true` כשהקטלוג הותקן.
   final bool changed;
   bool sourceUnreadable;
+
+  /// ההודעות ש-[verifyAndUpdate] מדווח כפריטים שנכשלו.
+  List<String> itemFailures;
   final started = Completer<void>();
   bool? releasedWhileReading;
 
@@ -62,6 +66,7 @@ class _GatedCompanions extends CompanionAssetsService {
     await proceed.future;
     if (error != null) throw error!;
     if (sourceUnreadable) onSourceUnreadable?.call();
+    itemFailures.forEach(onItemFailed ?? (_) {});
     return changed;
   }
 }
@@ -521,6 +526,81 @@ void main() {
       LibraryMessages.mirrorCompanionsUnreadable('הספרייה מעודכנת'),
     );
     expect(completed.sourceReleased, isTrue);
+  });
+
+  group('פריט נלווה שנכשל', () {
+    Future<(LibraryUpdateBloc, _GatedCompanions)> started({
+      List<String> failures = const [],
+      bool unreadable = false,
+    }) async {
+      late LibraryUpdateBloc bloc;
+      final companions = _GatedCompanions(
+        () => bloc.state,
+        Completer<void>()..complete(),
+        sourceUnreadable: unreadable,
+        itemFailures: failures,
+      );
+      bloc = build(
+        LibraryUpdateSource(
+          library: _ReleasingService(nonePlan),
+          companions: companions,
+          fromNetwork: false,
+        ),
+      );
+      addTearDown(bloc.close);
+      return (bloc, companions);
+    }
+
+    Future<LibraryUpdateState> run(LibraryUpdateBloc bloc) async {
+      final done = until(bloc, LibraryUpdateStatus.completed);
+      await startMirror(bloc);
+      return done;
+    }
+
+    test('ההודעה של הפריט מצורפת לסיכום, והכונן משתחרר', () async {
+      final (bloc, _) = await started(failures: ['אין מקום']);
+
+      final completed = await run(bloc);
+
+      expect(
+        completed.message,
+        LibraryMessages.withCompanionFailure('הספרייה מעודכנת', 'אין מקום'),
+      );
+      expect(completed.sourceReleased, isTrue);
+    });
+
+    test('כמה כשלים ביחד עם כונן שלא נקרא: כולם בסיכום, לפי הסדר', () async {
+      final (bloc, _) = await started(
+        failures: ['ראשון', 'שני'],
+        unreadable: true,
+      );
+
+      final completed = await run(bloc);
+
+      expect(
+        completed.message,
+        LibraryMessages.withCompanionFailure(
+          LibraryMessages.withCompanionFailure(
+            LibraryMessages.mirrorCompanionsUnreadable('הספרייה מעודכנת'),
+            'ראשון',
+          ),
+          'שני',
+        ),
+      );
+    });
+
+    test('כשל מריצה קודמת אינו נשאר בריצה הבאה', () async {
+      final (bloc, companions) = await started(failures: ['ישן']);
+      await run(bloc);
+      companions
+        ..itemFailures = []
+        ..sourceUnreadable = false;
+      bloc.add(const ResetLibraryUpdate());
+
+      final completed = await run(bloc);
+
+      expect(completed.message, 'הספרייה מעודכנת');
+    });
   });
 
   test('כשל בהחלה בריצת מראה: אין שחרור, והתוצאה היא הכשל', () async {

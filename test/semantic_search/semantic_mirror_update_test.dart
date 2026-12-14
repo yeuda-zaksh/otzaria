@@ -1,0 +1,534 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:otzaria/core/messages/library_messages.dart';
+import 'package:otzaria/library_update/mirror/library_mirror.dart';
+import 'package:otzaria/library_update/services/companion_assets_service.dart';
+import 'package:otzaria/search_feedback/search_feedback_api.dart';
+import 'package:otzaria/semantic_search/models/semantic_engine_models.dart';
+import 'package:otzaria/semantic_search/models/semantic_failure.dart';
+import 'package:otzaria/semantic_search/models/semantic_vectors_family.dart';
+import 'package:otzaria/semantic_search/models/semantic_vectors_release.dart';
+import 'package:otzaria/semantic_search/repository/semantic_mirror_source.dart';
+import 'package:otzaria/semantic_search/repository/semantic_search_repository.dart';
+import 'package:path/path.dart' as p;
+
+import 'semantic_test_support.dart';
+
+const _releaseTag = 'vectors-qa491-v31-20260930165019';
+
+/// מנוע שהכונן נשלף בזמן ההתקנה שלו.
+class _DrivePullingBackend extends FakeBackend {
+  _DrivePullingBackend(this.file);
+
+  final File file;
+
+  @override
+  Future<SemanticInstallSummary> installVectors(
+    SemanticInstallRequest request, {
+    required SemanticCancelHandle cancel,
+  }) async {
+    installRequests.add(request);
+    file.deleteSync();
+    throw const SemanticFailure(SemanticFailureKind.artifactMissing);
+  }
+}
+
+/// התקנה שממתינה לביטול ונעצרת בו, כמו המנוע.
+class _CancellableInstallBackend extends FakeBackend {
+  final installing = Completer<void>();
+  final sawCancel = Completer<void>();
+
+  @override
+  Future<SemanticInstallSummary> installVectors(
+    SemanticInstallRequest request, {
+    required SemanticCancelHandle cancel,
+  }) async {
+    installRequests.add(request);
+    installing.complete();
+    cancel.onCancel(sawCancel.complete);
+    await sawCancel.future;
+    throw const SemanticFailure(SemanticFailureKind.cancelled);
+  }
+}
+
+typedef _Subject = ({
+  SemanticSearchRepository repository,
+  FakeBackend backend,
+  FakeSettingsStore settings,
+  SemanticMirrorSource source,
+  FakeLocator locator,
+  FakeDownloads downloads,
+});
+
+Matcher _failedWith(String message) => isA<CompanionItemFailed>().having(
+  (failure) => failure.message,
+  'message',
+  message,
+);
+
+final _unreadable = isA<CompanionSourceUnreadable>();
+
+class _ThrowingLocator extends FakeLocator {
+  _ThrowingLocator(this.error);
+
+  final Object error;
+
+  @override
+  Future<SemanticVectorsRelease?> findForLibraryVersion(
+    int libraryVersion, {
+    String? libraryTag,
+    required List<SemanticVectorsCandidate> candidates,
+  }) async => throw error;
+}
+
+void main() {
+  late Directory root;
+  late Directory driveDir;
+  final segment = utf8.encode('vectors segment bytes ' * 50);
+
+  setUp(() {
+    root = Directory.systemTemp.createTempSync('semantic_mirror_');
+    driveDir = Directory.systemTemp.createTempSync('semantic_drive_');
+    File(p.join(driveDir.path, 'vectors', 'seg.zst'))
+      ..createSync(recursive: true)
+      ..writeAsBytesSync(segment);
+  });
+
+  tearDown(() {
+    root.deleteSync(recursive: true);
+    driveDir.deleteSync(recursive: true);
+  });
+
+  String driveRoot() => p.normalize(p.absolute(driveDir.path));
+  String segmentOnDrive() => p.joinAll([driveRoot(), 'vectors', 'seg.zst']);
+
+  LibraryMirror mirror({String segmentPath = 'vectors/seg.zst'}) =>
+      LibraryMirror.parse(driveRoot(), {
+        'formatVersion': 1,
+        'repositories': <String, Object?>{},
+        'files': {
+          'https://github.test/vectors/0': {
+            'path': segmentPath,
+            'size': segment.length,
+          },
+        },
+      });
+
+  SemanticVectorsRelease release({
+    int version = 31,
+    int parts = 1,
+    String? digest = 'ab',
+    String name = 'seg.zst',
+    int uncompressed = 10,
+  }) => SemanticVectorsRelease(
+    libraryTag: 'v$version-20260930165019',
+    releaseTag: 'vectors-qa491-v$version-20260930165019',
+    toLibraryVersion: version,
+    kind: 'base',
+    manifestJson: '{"kind":"base"}',
+    publishedManifestSha256: digest == null ? null : 'ab' * 32,
+    files: [
+      for (var i = 0; i < parts; i++)
+        SemanticVectorsFile(
+          name: parts == 1 ? name : '$name.part-00$i',
+          downloadUrl: 'https://github.test/vectors/$i',
+          size: segment.length,
+          sha256: sha256.convert(segment).toString(),
+          assetId: '$i',
+        ),
+    ],
+    segmentUncompressedSize: uncompressed,
+  );
+
+  const installed31 = SemanticInstallSummary(
+    kind: 'base',
+    libraryVersion: 31,
+    segments: 1,
+    bytesOnDisk: 10,
+    needsCompaction: false,
+    alreadyApplied: false,
+  );
+
+  _Subject subject({
+    SemanticVectorsRelease? found,
+    FakeLocator? locator,
+    FakeBackend? backend,
+    LibraryMirror? drive,
+    bool enabled = true,
+    bool installed = true,
+    bool offline = false,
+    bool paused = false,
+    SearchFeedbackConsent consent = SearchFeedbackConsent.granted,
+    int? libraryVersion = 31,
+    int freeBytes = -1,
+  }) {
+    installModelFiles(root);
+    final settings = FakeSettingsStore()
+      ..dataEnabled = enabled
+      ..isOfflineMode = offline
+      ..downloadPaused = paused;
+    final engine = backend ?? FakeBackend();
+    engine
+      ..vectors = installed ? installedV30 : SemanticVectorsSummary.absent
+      ..installResults.add(installed31);
+    final finder = locator ?? FakeLocator(found ?? release());
+    final downloads = FakeDownloads();
+    return (
+      repository: buildRepository(
+        root: root,
+        backend: engine,
+        settings: settings,
+        consent: FakeConsentStore(consent),
+        libraryVersion: libraryVersion,
+        freeBytes: freeBytes,
+      ),
+      backend: engine,
+      settings: settings,
+      source: SemanticMirrorSource(
+        mirror: drive ?? mirror(),
+        locator: finder,
+        download: downloads.call,
+      ),
+      locator: finder,
+      downloads: downloads,
+    );
+  }
+
+  group('ההצעה מול הכונן', () {
+    test('סט חדש מהמותקן: מוצע עם תג ה-release וה-digest', () async {
+      final f = subject();
+
+      final offered = await f.repository.mirrorVectorsOffer(f.source);
+
+      expect(offered?.releaseTag, _releaseTag);
+      expect(offered?.publishedManifestSha256, 'ab' * 32);
+      expect(f.locator.lookups, [31]);
+    });
+
+    test('מצב לא מקוון אינו מונע עדכון מהכונן', () async {
+      final f = subject(offline: true);
+
+      expect(await f.repository.mirrorVectorsOffer(f.source), isNotNull);
+    });
+
+    for (final (name, make) in <(String, _Subject Function())>[
+      ('החיפוש החכם לא הופעל', () => subject(enabled: false)),
+      ('התקנה ראשונה נשארת בהורדה מהרשת', () => subject(installed: false)),
+      ('ההורדה הושהתה ידנית', () => subject(paused: true)),
+      (
+        'אין הסכמה',
+        () => subject(consent: SearchFeedbackConsent.declined),
+      ),
+    ]) {
+      test('לא מוצע כש$name', () async {
+        final f = make();
+
+        expect(await f.repository.mirrorVectorsOffer(f.source), isNull);
+        expect(f.locator.lookups, isEmpty);
+      });
+    }
+
+    for (final version in [30, 29]) {
+      test(
+        'גרסה $version בכונן מול 30 מותקנת: אינה מוצעת ואינה מותקנת',
+        () async {
+          final f = subject(found: release(version: version));
+
+          expect(await f.repository.mirrorVectorsOffer(f.source), isNull);
+          await f.repository.updateVectorsFromMirror(source: f.source);
+
+          expect(f.backend.installRequests, isEmpty);
+          expect(f.backend.vectors, installedV30);
+        },
+      );
+    }
+
+    test('גרסת הספרייה אינה ידועה: לא מציעים בלי הוכחה', () async {
+      final f = subject(libraryVersion: null);
+
+      expect(await f.repository.mirrorVectorsOffer(f.source), isNull);
+      expect(f.locator.lookups, isEmpty);
+    });
+
+    test('בכונן אין סט לגרסה: אין מה להציע', () async {
+      final f = subject(locator: FakeLocator());
+
+      expect(await f.repository.mirrorVectorsOffer(f.source), isNull);
+    });
+
+    test('release שדולג (המנוע דחה אותו): אינו מוצע שוב', () async {
+      final f = subject();
+      f.settings.skippedVectorsRelease = _releaseTag;
+
+      expect(await f.repository.mirrorVectorsOffer(f.source), isNull);
+    });
+
+    test('כונן שהוכן לתחילית לא מוכרת: כשל שמוצג למשתמש', () async {
+      final locator = FakeLocator()
+        ..unrecognizedTag = 'vectors-other-v31-20260930165019';
+      final f = subject(locator: locator);
+
+      await expectLater(
+        f.repository.mirrorVectorsOffer(f.source),
+        throwsA(_failedWith(LibraryMessages.mirrorSemanticIncompatible)),
+      );
+    });
+
+    test('release בלי digest שפורסם: הכונן אינו נקרא', () async {
+      final f = subject(found: release(digest: null));
+
+      await expectLater(
+        f.repository.mirrorVectorsOffer(f.source),
+        throwsA(_unreadable),
+      );
+    });
+
+    for (final (kind, matcher) in <(SemanticFailureKind, Matcher)>[
+      (SemanticFailureKind.releaseMalformed, _unreadable),
+      (SemanticFailureKind.artifactNotPublished, _unreadable),
+      (
+        SemanticFailureKind.artifactIncompatible,
+        _failedWith(LibraryMessages.mirrorSemanticIncompatible),
+      ),
+      (
+        SemanticFailureKind.network,
+        _failedWith(LibraryMessages.mirrorSemanticFailed),
+      ),
+    ]) {
+      test('כשל ${kind.name} של המאתר מסווג נכון', () async {
+        final f = subject(locator: _ThrowingLocator(SemanticFailure(kind)));
+
+        await expectLater(
+          f.repository.mirrorVectorsOffer(f.source),
+          throwsA(matcher),
+        );
+      });
+    }
+
+    test('עבודה אחרת רצה: ההצעה אינה נוגעת במצב שלה', () async {
+      final f = subject(found: release(parts: 2));
+      final started = Completer<void>();
+      final gate = Completer<void>();
+      final downloading = SemanticMirrorSource(
+        mirror: f.source.mirror,
+        locator: f.locator,
+        download:
+            ({
+              required url,
+              required destPath,
+              required resumeIdentity,
+              expectedSize,
+              expectedSha256,
+              onProgress,
+              isCancelled,
+            }) async {
+              if (!started.isCompleted) started.complete();
+              await gate.future;
+              await File(destPath).create(recursive: true);
+            },
+      );
+      final running = f.repository.updateVectorsFromMirror(source: downloading);
+      await started.future;
+
+      expect(await f.repository.mirrorVectorsOffer(f.source), isNull);
+      await f.repository.updateVectorsFromMirror(source: f.source);
+      expect(f.downloads.urls, isEmpty, reason: 'לא התחילה עבודה שנייה');
+
+      gate.complete();
+      await running;
+      expect(f.backend.installRequests, hasLength(1));
+    });
+  });
+
+  group('התקנה מהכונן', () {
+    test('segment יחיד: מאומת ומותקן במקום, בלי העתקה', () async {
+      final f = subject();
+      final statuses = <String>[];
+
+      await f.repository.updateVectorsFromMirror(
+        source: f.source,
+        onStatus: (message, _) => statuses.add(message),
+      );
+
+      expect(f.backend.installRequests.single.segmentPath, segmentOnDrive());
+      expect(
+        f.backend.installRequests.single.publishedManifestSha256,
+        hasLength(64),
+      );
+      expect(f.downloads.urls, isEmpty);
+      expect(f.backend.vectors.libraryVersion, 31);
+      expect(f.settings.lastVectorsUpdate, isNotNull);
+      expect(statuses, [
+        LibraryMessages.mirrorSemanticVerifying,
+        LibraryMessages.mirrorSemanticInstalling,
+      ]);
+    });
+
+    test('segment יחיד בסיומת אחרת מהנכס: מועתק בשם הנכס', () async {
+      File(p.join(driveDir.path, 'vectors', 'seg.bin'))
+          .writeAsBytesSync(segment);
+      final f = subject(drive: mirror(segmentPath: 'vectors/seg.bin'));
+
+      await f.repository.updateVectorsFromMirror(source: f.source);
+
+      expect(f.downloads.urls, ['https://github.test/vectors/0']);
+      expect(
+        f.backend.installRequests.single.segmentPath,
+        isNot(segmentOnDrive()),
+      );
+    });
+
+    test('segment מפוצל: מועתק דרך מוריד המראה ומדווח התקדמות', () async {
+      final f = subject(found: release(parts: 2));
+      final progress = <(int, int?)>[];
+
+      await f.repository.updateVectorsFromMirror(
+        source: f.source,
+        onProgress: (received, total) => progress.add((received, total)),
+      );
+
+      expect(f.downloads.urls, [
+        'https://github.test/vectors/0',
+        'https://github.test/vectors/1',
+      ]);
+      expect(f.backend.vectors.libraryVersion, 31);
+      expect(progress, isNotEmpty);
+      expect(progress.last.$1, progress.last.$2);
+    });
+
+    test('תוכן שונה מהמניפסט: הכונן אינו נקרא, והסט הישן נשאר', () async {
+      File(segmentOnDrive()).writeAsBytesSync(List.filled(segment.length, 0));
+      final f = subject();
+
+      await expectLater(
+        f.repository.updateVectorsFromMirror(source: f.source),
+        throwsA(_unreadable),
+      );
+      expect(f.backend.installRequests, isEmpty);
+      expect(f.backend.vectors, installedV30);
+    });
+
+    test('קובץ שחסר בכונן: הכונן אינו נקרא', () async {
+      File(segmentOnDrive()).deleteSync();
+      final f = subject();
+
+      await expectLater(
+        f.repository.updateVectorsFromMirror(source: f.source),
+        throwsA(_unreadable),
+      );
+      expect(f.backend.installRequests, isEmpty);
+    });
+
+    test('כונן שנשלף באמצע ההתקנה: אינו נקרא, והסט הישן נשאר', () async {
+      final backend = _DrivePullingBackend(File(segmentOnDrive()));
+      final f = subject(backend: backend);
+
+      await expectLater(
+        f.repository.updateVectorsFromMirror(source: f.source),
+        throwsA(_unreadable),
+      );
+      expect(backend.vectors, installedV30);
+    });
+
+    test('סט חדש שהותקן בזמן האימות אינו נדרס בישן', () async {
+      final f = subject();
+      const newer = SemanticVectorsSummary(
+        present: true,
+        modelFamilyId: kTestModelFamilyId,
+        libraryVersion: 31,
+        libraryReleaseTag: 'v31-20260930165019',
+      );
+
+      await f.repository.updateVectorsFromMirror(
+        source: f.source,
+        onStatus: (message, _) {
+          if (message == LibraryMessages.mirrorSemanticInstalling) {
+            f.backend.vectors = newer;
+          }
+        },
+      );
+
+      expect(f.backend.installRequests, isEmpty);
+      expect(f.backend.vectors, newer);
+    });
+
+    test('אין מקום פנוי: כשל עם הודעה, בלי התקנה', () async {
+      final f = subject(freeBytes: 5);
+
+      await expectLater(
+        f.repository.updateVectorsFromMirror(source: f.source),
+        throwsA(_failedWith(LibraryMessages.mirrorSemanticNoDiskSpace)),
+      );
+      expect(f.backend.installRequests, isEmpty);
+    });
+
+    test('המנוע דוחה את הסט כשדה שאינו נקרא: כשל עם הודעה', () async {
+      final f = subject();
+      f.backend.installFailures.add(
+        const SemanticFailure(
+          SemanticFailureKind.artifactIncompatible,
+          'precision',
+          'store.vector_precision',
+        ),
+      );
+
+      await expectLater(
+        f.repository.updateVectorsFromMirror(source: f.source),
+        throwsA(_failedWith(LibraryMessages.mirrorSemanticIncompatible)),
+      );
+      expect(f.settings.skippedVectorsRelease, _releaseTag);
+    });
+
+    test('כשל התקנה אחר: כשל עם הודעה, והסט הישן נשאר', () async {
+      final f = subject();
+      f.backend.installFailures.add(
+        const SemanticFailure(SemanticFailureKind.internal),
+      );
+
+      await expectLater(
+        f.repository.updateVectorsFromMirror(source: f.source),
+        throwsA(_failedWith(LibraryMessages.mirrorSemanticFailed)),
+      );
+      expect(f.backend.vectors, installedV30);
+    });
+
+    test('ביטול לפני ההתקנה: לא מותקן ואינו כשל', () async {
+      final f = subject();
+      var cancelled = false;
+
+      await f.repository.updateVectorsFromMirror(
+        source: f.source,
+        isCancelled: () => cancelled,
+        onStatus: (message, _) {
+          if (message == LibraryMessages.mirrorSemanticInstalling) {
+            cancelled = true;
+          }
+        },
+      );
+
+      expect(f.backend.installRequests, isEmpty);
+      expect(f.settings.lastVectorsUpdate, isNull);
+    });
+
+    test('ביטול בזמן ההתקנה מגיע למנוע, ואינו כשל', () async {
+      final backend = _CancellableInstallBackend();
+      final f = subject(backend: backend);
+      var cancelled = false;
+
+      final running = f.repository.updateVectorsFromMirror(
+        source: f.source,
+        isCancelled: () => cancelled,
+      );
+      await backend.installing.future;
+      cancelled = true;
+      await running;
+
+      expect(backend.sawCancel.isCompleted, isTrue);
+      expect(f.settings.lastVectorsUpdate, isNull);
+    });
+  });
+}

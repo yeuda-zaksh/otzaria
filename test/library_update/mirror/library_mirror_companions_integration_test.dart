@@ -6,21 +6,31 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:otzaria/core/download_network_policy.dart';
 import 'package:otzaria/core/local_source_client.dart';
+import 'package:otzaria/core/messages/common_messages.dart';
 import 'package:otzaria/core/messages/library_messages.dart';
 import 'package:otzaria/external_catalog/repository/external_catalog_repository.dart';
 import 'package:otzaria/library_update/bloc/library_update_bloc.dart';
 import 'package:otzaria/library_update/mirror/library_mirror.dart';
 import 'package:otzaria/library_update/mirror/library_mirror_companions.dart';
 import 'package:otzaria/library_update/mirror/library_mirror_http_client.dart';
+import 'package:otzaria/library_update/mirror/mirror_semantic_vectors.dart';
 import 'package:otzaria/library_update/repository/library_update_source.dart';
 import 'package:otzaria/library_update/services/companion_assets_service.dart';
 import 'package:otzaria/search/magic_dictionary_downloader.dart';
+import 'package:otzaria/semantic_search/models/semantic_engine_models.dart';
+import 'package:otzaria/semantic_search/models/semantic_failure.dart';
+import 'package:otzaria/semantic_search/models/semantic_paths.dart';
+import 'package:otzaria/semantic_search/repository/semantic_mirror_source.dart';
+import 'package:otzaria/semantic_search/repository/semantic_mirror_vectors.dart';
+import 'package:otzaria/semantic_search/repository/semantic_search_repository.dart';
 import 'package:otzaria/tools/biographies/data/biographies_downloader.dart';
 import 'package:otzaria/tools/biographies/repository/biographies_repository.dart';
 import 'package:path/path.dart' as p;
 import 'package:seforim_library_updater/seforim_library_updater.dart';
 
+import '../../semantic_search/semantic_test_support.dart';
 import '../../support/fake_library_update_service.dart';
 import '../../support/hanging_abortable_client.dart';
 
@@ -164,6 +174,7 @@ void main() {
   Future<LibraryUpdateBloc> startBloc({
     Future<http.StreamedResponse>? Function(http.BaseRequest request)? before,
     CompanionAssetsService? network,
+    MirrorSemanticVectors Function(http.Client reads)? semanticVectors,
   }) async {
     mirror = await LibraryMirror.open(mirrorDir);
     drive = _Drive(LibraryMirrorHttpClient(mirror), before: before);
@@ -192,6 +203,7 @@ void main() {
           },
         ),
         invalidateExternalBooksCache: () {},
+        semanticVectors: semanticVectors,
       ),
       fromNetwork: false,
     );
@@ -436,5 +448,266 @@ void main() {
     expect(hanging.aborted, 1);
     expect(completed.message, 'הספרייה מעודכנת');
     expect(read(dictionaryPath), 'DICT');
+  });
+
+  group('חיפוש חכם', () {
+    const vectorsDir = 'semantic/v40-20261201064231/vectors';
+    const segmentName = 'otzaria-vectors-0e87cbd9-v40-base.oxv.zst';
+    late Directory data;
+    late FakeBackend backend;
+    late FakeSettingsStore settings;
+    late SemanticSearchRepository repository;
+
+    SemanticVectorsSummary vectorsOf(int version) => SemanticVectorsSummary(
+      present: true,
+      modelFamilyId: kTestModelFamilyId,
+      libraryVersion: version,
+      libraryReleaseTag: 'v$version-20261101000000',
+    );
+
+    void installVectors(int version) {
+      backend.vectors = vectorsOf(version);
+    }
+
+    MirrorSemanticVectors Function(http.Client) vectors() =>
+        (reads) => SemanticSearchMirrorVectors(
+          SemanticMirrorSource.viaClient(mirror, reads),
+          repository: () => repository,
+          dataEnabled: () => settings.dataEnabled,
+        );
+
+    Future<LibraryUpdateState> runMirror({
+      Future<http.StreamedResponse>? Function(http.BaseRequest request)? before,
+    }) async {
+      final bloc = await startBloc(before: before, semanticVectors: vectors());
+      final done = until(bloc, LibraryUpdateStatus.completed);
+      await startMirror(bloc);
+      return done;
+    }
+
+    String vectorsRequests() =>
+        drive.urls.where((u) => u.path.contains('vectors-')).join(' ');
+
+    setUp(() {
+      data = Directory.systemTemp.createTempSync('mirror_semantic_it_');
+      installModelFiles(data);
+      backend = FakeBackend()
+        ..installResults.add(
+          const SemanticInstallSummary(
+            kind: 'base',
+            libraryVersion: 40,
+            segments: 1,
+            bytesOnDisk: 10,
+            needsCompaction: false,
+            alreadyApplied: false,
+          ),
+        );
+      installVectors(39);
+      settings = FakeSettingsStore()..dataEnabled = true;
+      repository = buildRepository(
+        root: data,
+        backend: backend,
+        settings: settings,
+        libraryVersion: 40,
+      );
+      installDictionary('DICT');
+      installBiographies('BIO', 'v0.3.0');
+    });
+
+    tearDown(() => data.deleteSync(recursive: true));
+
+    /// ה-segment מפוצל לשני חלקים כמו שהמפרסם מעלה, והמניפסט, רשימת ה-releases
+    /// והאינדקס מתואמים אליהם.
+    void splitSegment() {
+      const parts = ['SEGM', 'ENT'];
+      final dir = p.join(mirrorDir, vectorsDir);
+      final names = [
+        for (var i = 0; i < parts.length; i++) '$segmentName.part-00$i',
+      ];
+      File(p.join(dir, segmentName)).deleteSync();
+      for (final (i, name) in names.indexed) {
+        write(p.join(dir, name), parts[i]);
+      }
+      final manifestName = segmentName.replaceFirst(
+        '.oxv.zst',
+        '.manifest.json',
+      );
+      final manifestFile = File(p.join(dir, manifestName));
+      final manifest = jsonDecode(manifestFile.readAsStringSync()) as Map;
+      manifest['files'] = [
+        for (final (i, name) in names.indexed)
+          {'file': name, 'size': parts[i].length, 'sha256': _sha(parts[i])},
+      ];
+      manifestFile.writeAsStringSync(jsonEncode(manifest));
+      final manifestSha = _sha(manifestFile.readAsStringSync());
+      const base =
+          'https://github.com/Otzaria/SeforimLibrary/releases/download/'
+          'vectors-qa491-v40-20261201064231';
+      final indexFile = File(p.join(mirrorDir, 'otzaria-mirror-api.json'));
+      final index = jsonDecode(indexFile.readAsStringSync()) as Map;
+      final files = index['files'] as Map;
+      files.remove('$base/$segmentName');
+      files['$base/$manifestName'] = {
+        'path': '$vectorsDir/$manifestName',
+        'size': manifestFile.lengthSync(),
+        'sha256': manifestSha,
+      };
+      for (final (i, name) in names.indexed) {
+        files['$base/$name'] = {
+          'path': '$vectorsDir/$name',
+          'size': parts[i].length,
+          'sha256': _sha(parts[i]),
+        };
+      }
+      indexFile.writeAsStringSync(jsonEncode(index));
+      final releasesFile = File(
+        p.join(mirrorDir, 'api', 'Otzaria', 'SeforimLibrary', 'releases.json'),
+      );
+      final releases = jsonDecode(releasesFile.readAsStringSync()) as List;
+      final release = releases.cast<Map>().firstWhere(
+        (r) => (r['tag_name'] as String).startsWith('vectors-'),
+      );
+      release['assets'] = [
+        {
+          'name': manifestName,
+          'size': manifestFile.lengthSync(),
+          'digest': 'sha256:$manifestSha',
+          'browser_download_url': '$base/$manifestName',
+        },
+        for (final (i, name) in names.indexed)
+          {
+            'name': name,
+            'size': parts[i].length,
+            'digest': 'sha256:${_sha(parts[i])}',
+            'browser_download_url': '$base/$name',
+          },
+      ];
+      releasesFile.writeAsStringSync(jsonEncode(releases));
+    }
+
+    test('סט חדש בכונן: מותקן במקום מקובץ הכונן, והכונן משתחרר אחרי', () async {
+      final completed = await runMirror();
+
+      expect(
+        backend.installRequests.single.segmentPath,
+        p.join(mirrorDir, vectorsDir, segmentName),
+      );
+      expect(backend.vectors.libraryVersion, 40);
+      expect(completed.message, 'הספרייה מעודכנת');
+      expect(completed.sourceReleased, isTrue);
+    });
+
+    test(
+      'segment מפוצל: מועתק דרך לקוח המראה גם ב-Wi-Fi בלבד בלי Wi-Fi',
+      () async {
+        splitSegment();
+        final saved = DownloadNetworkPolicy.instance;
+        final wifiOnly = DownloadNetworkPolicy(
+          isAndroid: true,
+          wifiOnlyReader: () => true,
+          wifiChanges: () => const Stream<bool>.empty(),
+        );
+        DownloadNetworkPolicy.instance = wifiOnly;
+        addTearDown(() async {
+          DownloadNetworkPolicy.instance = saved;
+          await wifiOnly.dispose();
+        });
+        final statuses = <String>[];
+        final bloc = await startBloc(semanticVectors: vectors());
+        final subscription = bloc.stream.listen((s) => statuses.add(s.message));
+        addTearDown(subscription.cancel);
+
+        final done = until(bloc, LibraryUpdateStatus.completed);
+        await startMirror(bloc);
+        final completed = await done;
+
+        expect(
+          p.dirname(backend.installRequests.single.segmentPath),
+          SemanticPaths(p.join(data.path, 'otzaria')).vectorsDownloadDirectory,
+        );
+        expect(backend.vectors.libraryVersion, 40);
+        expect(statuses, isNot(contains(CommonMessages.waitingForWifi)));
+        expect(completed.message, 'הספרייה מעודכנת');
+        expect(vectorsRequests(), contains('.part-000'));
+      },
+    );
+
+    test('מותקן חדש מהכונן: לא נדרס ולא מוצג כשל', () async {
+      installVectors(41);
+
+      final completed = await runMirror();
+
+      expect(backend.installRequests, isEmpty);
+      expect(backend.vectors.libraryVersion, 41);
+      expect(completed.message, 'הספרייה מעודכנת');
+    });
+
+    test('התקנה ראשונה נשארת בהורדה מהרשת: הכונן לא נקרא', () async {
+      backend.vectors = SemanticVectorsSummary.absent;
+
+      final completed = await runMirror();
+
+      expect(backend.installRequests, isEmpty);
+      expect(vectorsRequests(), isEmpty);
+      expect(completed.message, 'הספרייה מעודכנת');
+    });
+
+    test('החיפוש החכם כבוי: הכונן אינו נשאל על וקטורים', () async {
+      settings.dataEnabled = false;
+
+      await runMirror();
+
+      expect(backend.installRequests, isEmpty);
+      expect(vectorsRequests(), isEmpty);
+    });
+
+    test('segment שהשתנה בכונן: דיווח כונן לא נקרא, והסט הישן נשאר', () async {
+      File(
+        p.join(mirrorDir, vectorsDir, segmentName),
+      ).writeAsStringSync('CORRUPT');
+
+      final completed = await runMirror();
+
+      expect(
+        completed.message,
+        LibraryMessages.mirrorCompanionsUnreadable('הספרייה מעודכנת'),
+      );
+      expect(backend.installRequests, isEmpty);
+      expect(backend.vectors.libraryVersion, 39);
+      expect(completed.sourceReleased, isTrue);
+    });
+
+    test('כשל קריאה של רשימת ה-releases: הכונן אינו נקרא, והסט נשאר', () async {
+      final completed = await runMirror(
+        before: (request) =>
+            request.url.path.contains('/releases/tags/vectors-')
+            ? Future.error(const FileSystemException('drive unplugged'))
+            : null,
+      );
+
+      expect(
+        completed.message,
+        LibraryMessages.mirrorCompanionsUnreadable('הספרייה מעודכנת'),
+      );
+      expect(backend.installRequests, isEmpty);
+      expect(completed.sourceReleased, isTrue);
+    });
+
+    test('המנוע דוחה את הסט: ההודעה מצורפת לסיכום העדכון', () async {
+      backend.installFailures.add(
+        const SemanticFailure(SemanticFailureKind.internal),
+      );
+
+      final completed = await runMirror();
+
+      expect(
+        completed.message,
+        LibraryMessages.withCompanionFailure(
+          'הספרייה מעודכנת',
+          LibraryMessages.mirrorSemanticFailed,
+        ),
+      );
+      expect(backend.vectors.libraryVersion, 39);
+    });
   });
 }
