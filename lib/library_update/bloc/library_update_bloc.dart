@@ -46,6 +46,9 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
   /// מקור הריצה הפעילה או האחרונה; [repository] ו-[companionAssets] הם הרשת.
   late LibraryUpdateSource _source = _networkSource;
 
+  // המראה של ריצת הכונן האחרונה, לבניית מקור נקי בניסיון חוזר.
+  LibraryMirror? _mirror;
+
   LibraryUpdateSource get _networkSource => LibraryUpdateSource(
     library: repository,
     companions: companionAssets,
@@ -105,6 +108,18 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
   // שינוי נלווים שריצה מבוטלת לא יכלה לדווח כי ריצה חדשה כבר busy —
   // הריצה החדשה תדווח אותו, אחרת הריענון/אינדוקס אובדים.
   bool _unreportedAssetsChange = false;
+
+  // הקבצים הנלווים של הריצה האחרונה לא נבדקו כי המקור לא נקרא.
+  bool _companionsUnreadable = false;
+
+  // מסתיים כשהנלווים של הריצה האחרונה (רשת או כונן) הפסיקו לרוץ.
+  Future<void> _companionsRun = Future.value();
+
+  // מסתיים כשאף ריצת נלווים קודמת כבר אינה עלולה לכתוב, גם כזו שדולגו אחריה.
+  Future<void> _companionWriters = Future.value();
+
+  // בקשת רשת תקועה אינה בודקת ביטול עד ה-timeout שלה (עד דקות).
+  static const _companionsStopLimit = Duration(seconds: 2);
 
   LibraryUpdateBloc({
     required this.repository,
@@ -233,6 +248,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     final opId = ++_operationId;
     final pending = _pendingCompleted;
     _pendingCompleted = null;
+    if (!await _sourceReadsEnded(opId)) return;
     if (pending != null) {
       emit(pending);
       return;
@@ -247,7 +263,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         message: canResume
             ? LibraryMessages.downloadPausedResumable
             : LibraryMessages.backgroundTimeLimitStopped,
-        hasUpdate: state.hasUpdate,
+        hasUpdate: state.hasUpdate || _unreportedAssetsChange,
         changedBookIds: state.changedBookIds,
         requiresFullIndexRefresh: state.requiresFullIndexRefresh,
         appliedReleaseTags: state.appliedReleaseTags,
@@ -288,6 +304,7 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         (_userInitiated || _pendingCompleted != null || !_canCancel(state));
     event.started.complete(!busy);
     if (busy) return;
+    _mirror = event.mirror;
     _source = mirrorSource(event.mirror);
     await _check(emit, automatic: false);
   }
@@ -301,11 +318,18 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
       return _onStart(const StartLibraryUpdate(), emit);
     }
     if (state.isBusy) return;
+    // כשל שנשאר במקור הקודם (קריאה שנתקעה) לא יכשיל כונן שחזר.
+    _source = mirrorSource(_mirror!);
     await _check(emit, automatic: false);
   }
 
   /// הריצה הפעילה או האחרונה קוראת מהמראה שבכונן ולא מהרשת.
   bool get isMirrorRun => !_source.fromNetwork;
+
+  /// במראה עם קבצים נלווים הכונן נקרא גם אחרי שרשרת ה-patches, ולכן הריצה
+  /// משחררת אותו רק כשהנלווים הסתיימו.
+  bool get _releasesSourceAfterCompanions =>
+      !_source.fromNetwork && _source.companions != null;
 
   static bool _awaitsUserChoice(LibraryUpdateState state) =>
       state.status == LibraryUpdateStatus.needsFullConfirmation ||
@@ -338,21 +362,20 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         case LibraryUpdatePlanKind.none:
           final assetsChanged =
               await _runCompanionAssets(emit, opId) || _unreportedAssetsChange;
-          // ביטול בזמן הנלווים אחרי שתלמוד/קטלוג כבר שונו: בלי completed עם
-          // hasUpdate הריענון והאינדוקס לא ירוצו עד הפעלה מחדש. state.isBusy
-          // מגן מדריסת ריצה חדשה שכבר התחילה — במקרה כזה השינוי נשמר לדיווח
-          // ע"י הריצה החדשה.
-          if (_isStale(opId) && (!assetsChanged || state.isBusy)) {
-            _unreportedAssetsChange = assetsChanged;
+          // ריצה שנעצרה מדווחת רק שינוי שמי שעצר אותה לא דיווח; state.isBusy
+          // מגן מדריסת ריצה חדשה — השינוי נשמר לדיווח שלה.
+          if (_isStale(opId) && (!_unreportedAssetsChange || state.isBusy)) {
             return;
           }
-          // תלמוד/קטלוג שהותקנו משנים את תוכן הספרייה — hasUpdate מפעיל
-          // ריענון ואינדוקס ב-UI גם כשה-DB עצמו לא עודכן.
+          // הקטלוג שהותקן משנה את תוכן הספרייה — hasUpdate מפעיל ריענון.
           emit(
             LibraryUpdateState(
               status: LibraryUpdateStatus.completed,
-              message: assetsChanged ? 'הספרייה עודכנה' : 'הספרייה מעודכנת',
+              message: _withCompanionsWarning(
+                assetsChanged ? 'הספרייה עודכנה' : 'הספרייה מעודכנת',
+              ),
               hasUpdate: assetsChanged,
+              sourceReleased: state.sourceReleased,
             ),
           );
         case LibraryUpdatePlanKind.delta:
@@ -786,20 +809,40 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     ?plan.fullDbReleaseTag,
   ];
 
-  /// מוודא שהקבצים הנלווים (תלמוד, קטלוגים, מילון) קיימים ומעודכנים, בסוף
-  /// כל בדיקת/החלת עדכון. best-effort — כשל לא הופך את העדכון לשגיאה.
-  /// מחזיר האם תוכן הספרייה השתנה (ראה [CompanionAssetsService.verifyAndUpdate]).
+  /// מוודא שהקבצים הנלווים (קטלוג, מילון, ביוגרפיות) מעודכנים; best-effort.
+  /// בריצה מהכונן הוא גם משחרר אותו בסיומם ([_releasesSourceAfterCompanions]).
   Future<bool> _runCompanionAssets(
     Emitter<LibraryUpdateState> emit,
     int opId, {
     String? libraryTag,
   }) async {
+    _companionsUnreadable = false;
     final service = _source.companions;
     if (service == null) return false;
+    final previous = _companionWriters;
+    final run = Completer<void>();
+    _companionsRun = run.future;
+    _companionWriters = Future.wait([previous, run.future]);
+    var changed = false;
     try {
-      return await service.verifyAndUpdate(
+      // ריצה שהוחלפה כותבת לאותם קבצים עד שהיא מזהה את הביטול; כשאינה נעצרת
+      // בזמן מדלגים על הנלווים, ולא כותבים בשתיהן יחד.
+      final previousStopped = await previous
+          .then((_) => true)
+          .timeout(_companionsStopLimit, onTimeout: () => false);
+      if (_isStale(opId)) return false;
+      if (!previousStopped) {
+        debugPrint(
+          '[LibraryUpdate] previous companions run still busy, skipped',
+        );
+        return false;
+      }
+      return changed = await service.verifyAndUpdate(
         libraryReleaseTag: libraryTag,
         isCancelled: () => _isStale(opId),
+        onSourceUnreadable: () {
+          if (!_isStale(opId)) _companionsUnreadable = true;
+        },
         onStatus: (message, phase) {
           if (_isStale(opId)) return;
           emit(
@@ -834,7 +877,46 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     } catch (e, st) {
       _logUpdateError('companionAssets', e, st);
       return false;
+    } finally {
+      // שינוי שהותקן בריצה שנעצרה עובר למי שעצר אותה או לריצה הבאה.
+      if (changed && _isStale(opId)) _unreportedAssetsChange = true;
+      await _releaseSourceAfterCompanions(emit, opId);
+      final pending = _pendingCompleted;
+      if (pending != null && _companionsUnreadable) {
+        _pendingCompleted = pending.copyWith(
+          message: _withCompanionsWarning(pending.message),
+        );
+      }
+      run.complete();
     }
+  }
+
+  String _withCompanionsWarning(String message) => _companionsUnreadable
+      ? LibraryMessages.mirrorCompanionsUnreadable(message)
+      : message;
+
+  /// ההערות עוד נקראות מהכונן, לכן יורדות לפני השחרור, אלא אם הכונן נקטע.
+  Future<void> _releaseSourceAfterCompanions(
+    Emitter<LibraryUpdateState> emit,
+    int opId,
+  ) async {
+    if (!_releasesSourceAfterCompanions || isClosed || _isStale(opId)) return;
+    final tags = (_pendingCompleted ?? state).appliedReleaseTags;
+    final fetchNotes = _source.fetchChangesNotes;
+    if (fetchNotes != null && tags.isNotEmpty && !_companionsUnreadable) {
+      emit(state.copyWith(message: LibraryMessages.mirrorReadingChangesNotes));
+      try {
+        await fetchNotes(tags, isCancelled: () => _isStale(opId));
+      } on CompanionSourceUnreadable {
+        if (!_isStale(opId)) _companionsUnreadable = true;
+      } catch (e, st) {
+        _logUpdateError('changesNotes', e, st);
+      }
+      if (isClosed || _isStale(opId)) return;
+    }
+    if (state.sourceReleased) return;
+    _pendingCompleted = _pendingCompleted?.copyWith(sourceReleased: true);
+    emit(state.copyWith(sourceReleased: true));
   }
 
   void _onDeclineFull(
@@ -857,15 +939,19 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
     );
   }
 
-  void _onCancel(CancelLibraryUpdate event, Emitter<LibraryUpdateState> emit) {
+  Future<void> _onCancel(
+    CancelLibraryUpdate event,
+    Emitter<LibraryUpdateState> emit,
+  ) async {
     // משלב כתיבת ה-DB ואילך ביטול אסור: ה-DB מתעדכן אטומית והריענון כבר בדרך,
     // וביטול כאן היה משאיר קטלוג ואינדקס ישנים עד restart.
     if (!_canCancel(state)) return;
-    _operationId++; // מבטל את הריצה הפעילה — ה-Future הישן יזהה זאת.
+    final cancelId = ++_operationId; // הריצה הפעילה תזהה זאת.
     // ה-DB כבר עודכן והביטול עצר רק את הקבצים הנלווים — פולטים את ה-completed
     // השמור כדי שהריענון והאינדוקס יופעלו בכל זאת.
     final pending = _pendingCompleted;
     _pendingCompleted = null;
+    if (!await _sourceReadsEnded(cancelId)) return;
     if (pending != null) {
       emit(pending);
       return;
@@ -886,7 +972,25 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
       );
       return;
     }
+    // ריצה שנעצרה מסרה לכאן שינוי שכבר הותקן (ראה [_runCompanionAssets]).
+    if (_unreportedAssetsChange) {
+      emit(
+        const LibraryUpdateState(
+          status: LibraryUpdateStatus.completed,
+          message: LibraryMessages.libraryUpdated,
+          hasUpdate: true,
+        ),
+      );
+      return;
+    }
     emit(const LibraryUpdateState(message: 'העדכון בוטל'));
+  }
+
+  /// תוצאת ריצה שבוטלה נפלטת רק אחרי שהפסיקה לקרוא מהכונן; `false` כשריצה
+  /// אחרת התחילה בינתיים.
+  Future<bool> _sourceReadsEnded(int cancelId) async {
+    if (!_source.fromNetwork) await _companionsRun;
+    return !isClosed && !_isStale(cancelId);
   }
 
   /// ביטול אפשרי עד שמתחילים לכתוב ל-DB. בדלתא נקודת האל-חזור היא שלב ה-applying
@@ -960,7 +1064,10 @@ class LibraryUpdateBloc extends Bloc<LibraryUpdateEvent, LibraryUpdateState> {
         bytesDownloaded: p.bytesDownloaded,
         bytesTotal: p.bytesTotal,
         applyProgress: p.applyProgress,
-        sourceReleased: p.sourceReleased,
+        // דיווח מאוחר אינו מבטל שחרור שכבר נפלט.
+        sourceReleased:
+            state.sourceReleased ||
+            (p.sourceReleased && !_releasesSourceAfterCompanions),
       ),
     );
   }
