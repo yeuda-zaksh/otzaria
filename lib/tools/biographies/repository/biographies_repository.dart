@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:otzaria/core/app_paths.dart';
@@ -157,12 +158,43 @@ class BiographiesRepository extends ChangeNotifier {
       final path = await _updatedPathProvider();
       final file = File(p.join(p.dirname(path), AuthorBiographyLinks.fileName));
       if (await file.exists()) {
-        return AuthorBiographyLinks.decode(await file.readAsString());
+        final bytes = await file.readAsBytes();
+        if (await _installedLinksAreCurrent(path, bytes)) {
+          return AuthorBiographyLinks.decode(utf8.decode(bytes));
+        }
       }
     } catch (e) {
       debugPrint('[Biographies] downloaded author mapping unreadable: $e');
     }
     return _bundledAuthorLinks ??= _loadBundledAuthorLinks();
+  }
+
+  /// עותק בלי סימון ירד מהרשת. עותק מכונן מוצג רק מול החבילה שהוכח חדש
+  /// ממנה; סימון שאינו של התוכן הזה (קריסה באמצע התקנה) אינו מוכיח דבר.
+  Future<bool> _installedLinksAreCurrent(String path, List<int> bytes) async {
+    final marker = File(
+      p.join(p.dirname(path), AuthorBiographyLinks.markerFileName),
+    );
+    if (!await marker.exists()) return true;
+    final recorded = AuthorBiographyLinks.decodeMarker(
+      await marker.readAsString(),
+      contentSha256: sha256.convert(bytes).toString(),
+    );
+    return recorded != null &&
+        recorded.bundledSha256 == await _bundledAuthorLinksSha256();
+  }
+
+  Future<String?> _bundledAuthorLinksSha256() async {
+    try {
+      final data = await _loadAsset(AuthorBiographyLinks.assetKey);
+      return sha256
+          .convert(
+            data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+          )
+          .toString();
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<Map<String, String>> _loadBundledAuthorLinks() async {

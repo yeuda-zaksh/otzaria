@@ -65,6 +65,8 @@ class LibraryChangesStore {
   Future<File> _fetchQueueFile() async =>
       File(p.join(await _dataRoot(), fetchQueueFileName));
 
+  static int _tmpWrites = 0;
+
   /// כותב אטומית (tmp + rename) את ההערות של [releaseTag] לתיקיית ה-pending.
   Future<void> writePending(String releaseTag, String markdown) async {
     if (!isSafeTag(releaseTag)) {
@@ -73,7 +75,8 @@ class LibraryChangesStore {
     final dir = await _pendingDir();
     await dir.create(recursive: true);
     final target = p.join(dir.path, '$releaseTag.md');
-    final tmp = File('$target.tmp');
+    // שם ייחודי: הורדה מהכונן ומהרשת יכולות לכתוב את אותו תג במקביל.
+    final tmp = File('$target.${_tmpWrites++}.tmp');
     await tmp.writeAsString(markdown, encoding: utf8, flush: true);
     await tmp.rename(target);
   }
