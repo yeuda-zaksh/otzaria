@@ -1,9 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:otzaria/core/messages/library_messages.dart';
 import 'package:otzaria/library_update/bloc/library_update_bloc.dart';
 import 'package:otzaria/library_update/mirror/library_mirror.dart';
+import 'package:otzaria/library_update/mirror/library_mirror_companions.dart';
 import 'package:otzaria/library_update/repository/library_update_source.dart';
 import 'package:otzaria/library_update/repository/library_update_repository.dart';
 import 'package:otzaria/library_update/services/companion_assets_service.dart';
@@ -430,6 +433,47 @@ void main() {
       expect(network.checkCalls, 0);
     });
 
+    test('"נסה שוב" אחרי כונן שנתקע בבדיקה: קורא מהכונן שחזר', () async {
+      var stuck = true;
+      var okSends = 0;
+      final drive = MockClient((request) {
+        if (stuck) return Completer<http.Response>().future;
+        okSends++;
+        return Future.value(http.Response('[]', 200));
+      });
+      final bloc = LibraryUpdateBloc(
+        repository: _FakeService(nonePlan),
+        isOfflineMode: () => true,
+        areUpdatesEnabled: () => false,
+        allowPrerelease: () => false,
+        hasInternet: () async => true,
+        isSourceReachable: () async => true,
+        // כמו libraryMirrorUpdateSource: מוניטור לכל מקור.
+        mirrorSource: (_) => source(
+          _DriveCheckService(
+            nonePlan,
+            MirrorReadClient(
+              drive,
+              MirrorReadMonitor(),
+              readTimeout: const Duration(milliseconds: 100),
+            ),
+          ),
+        ),
+      );
+      addTearDown(bloc.close);
+
+      final failed = until(bloc, LibraryUpdateStatus.error);
+      await startMirror(bloc);
+      await failed;
+
+      stuck = false;
+      final done = until(bloc, LibraryUpdateStatus.completed);
+      bloc.add(const RetryLibraryUpdate());
+      await done;
+
+      expect(okSends, 1);
+    });
+
     test('בדיקה אוטומטית אינה מוחקת אישור הורדה מלאה שממתין', () async {
       final network = _FakeService(nonePlan);
       final bloc = build(
@@ -545,6 +589,22 @@ void main() {
 }
 
 /// מסד מלא ואחריו השלמה: רושם אילו תוכניות דלתא הוחלו.
+/// הבדיקה קוראת מהכונן דרך [client].
+class _DriveCheckService extends _FakeService {
+  _DriveCheckService(super.plan, this.client);
+
+  final http.Client client;
+
+  @override
+  Future<LibraryUpdatePlan> checkForUpdate({
+    required bool allowPrerelease,
+  }) async {
+    checkCalls++;
+    await client.get(Uri.parse('https://api.github.com/repos/o/r/releases'));
+    return plan;
+  }
+}
+
 class _FollowUpService extends _FakeService {
   _FollowUpService(super.plan, {this.deltaError});
 
