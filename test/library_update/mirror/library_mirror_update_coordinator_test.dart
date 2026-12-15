@@ -26,6 +26,7 @@ class _UnreadableCompanions extends CompanionAssetsService {
     bool Function()? isCancelled,
     String? libraryReleaseTag,
     void Function()? onSourceUnreadable,
+    void Function(String message)? onItemFailed,
   }) async {
     onSourceUnreadable?.call();
     return false;

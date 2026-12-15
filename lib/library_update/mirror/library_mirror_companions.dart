@@ -8,12 +8,14 @@ import 'package:otzaria/tools/biographies/data/biographies_downloader.dart';
 
 import 'mirror_companion_gate.dart';
 import 'mirror_read_monitor.dart';
+import 'mirror_semantic_vectors.dart';
 
-/// הנלווים מהמראה דרך [mirrorClient] מאחורי [MirrorCompanionGate]; וקטורי
-/// החיפוש הסמנטי אינם מתעדכנים מהכונן. [monitor] משותף לקוראים נוספים.
+/// הנלווים מהמראה דרך [mirrorClient] מאחורי [MirrorCompanionGate]; הוקטורים
+/// מתעדכנים רק עם [semanticVectors]. [monitor] משותף לקוראים נוספים.
 CompanionAssetsService libraryMirrorCompanionAssets(
   http.Client mirrorClient, {
   MirrorReadMonitor? monitor,
+  MirrorSemanticVectors Function(http.Client reads)? semanticVectors,
   ExternalCatalogRepository Function(http.Client client)? catalogRepository,
   MagicDictionaryDownloader Function(http.Client client)? dictionaryFactory,
   BiographiesDownloader Function(
@@ -39,6 +41,7 @@ CompanionAssetsService libraryMirrorCompanionAssets(
     catalog: catalog,
     dictionaryFactory: dictionaryFactory,
     biographiesFactory: biographiesFactory,
+    vectors: semanticVectors?.call(client),
   );
   return CompanionAssetsService(
     clientFactory: () => client,
@@ -47,6 +50,7 @@ CompanionAssetsService libraryMirrorCompanionAssets(
     biographiesFactory: wiring.biographies,
     invalidateExternalBooksCache: invalidateExternalBooksCache,
     itemGate: wiring.gate,
+    semanticVectorsFromMirror: wiring.vectors?.update,
   );
 }
 
@@ -58,9 +62,13 @@ class _MirrorCompanionWiring {
     required this.catalog,
     required this._dictionaryFactory,
     required this._biographiesFactory,
+    this.vectors,
   }) {
     gate = MirrorCompanionGate(
       monitor: monitor,
+      provenOffers: {
+        if (vectors != null) CompanionItem.semanticVectors: vectors!.offer,
+      },
       catalogReadable: catalog.isInstalledCatalogReadable,
       probes: {
         CompanionItem.dictionary: _dictionaryProbe(),
@@ -79,6 +87,7 @@ class _MirrorCompanionWiring {
     Future<String?> Function() authorLinksTag,
   )?
   _biographiesFactory;
+  final MirrorSemanticVectors? vectors;
   late final MirrorCompanionGate gate;
 
   MagicDictionaryDownloader dictionary() =>
