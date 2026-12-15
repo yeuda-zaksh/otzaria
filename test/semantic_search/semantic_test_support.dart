@@ -500,6 +500,15 @@ class FakeLocator extends SemanticVectorsReleaseLocator {
         : null;
   }
 
+  /// מה [findUnrecognizedVectorsTag] מחזיר.
+  String? unrecognizedTag;
+
+  @override
+  Future<String?> findUnrecognizedVectorsTag(
+    int libraryVersion,
+    Iterable<String> knownPrefixes,
+  ) async => unrecognizedTag;
+
   /// מה [findDeltaChain] מחזיר; `null` = ה-base.
   List<SemanticVectorsRelease>? chain;
   final List<({SemanticVectorsRelease target, int installedVersion})>
