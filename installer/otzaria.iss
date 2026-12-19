@@ -12,7 +12,7 @@
 ; בשקט ללא אשף).
 
 #define MyAppName "אוצריא"
-#define MyAppVersion "0.9.98"
+#define MyAppVersion "0.9.99"
 #include "product_identity.iss"
 ; גרסת מאפייני הקובץ. טקסט: הגרסה המלאה עם מספר הבנייה; מספרי: major.minor.patch.hotfix
 ; (tool/windows/OtzariaVersion.ps1). CI מעביר אותם במשתני סביבה; בלעדיהם נופלים ל-MyAppVersion.
