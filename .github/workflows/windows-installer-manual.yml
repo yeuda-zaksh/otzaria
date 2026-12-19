@@ -1,0 +1,60 @@
+name: "Windows installer (manual)"
+
+# הרצה ידנית בלבד: לשונית Actions ← "Windows installer (manual)" ← Run workflow.
+# בונה את אפליקציית Windows x64 ואת מתקין Inno Setup ומעלה אותו כ-artifact. לא יוצר release ולא מפרסם דבר.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter SDK
+        uses: ./.github/actions/setup-flutter
+        with:
+          flutter-version: 3.50.1
+          cache-suffix: manual-installer
+          cache: false
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install innosetup --version 6.7.1 -y --no-progress
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup 6\ISCC.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Prepare dependencies
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          flutter pub get
+          dart run tool/generate_search_index.dart
+          dart run tool/generate_settings_l10n.dart
+
+      - name: Build Flutter Windows app
+        shell: pwsh
+        run: flutter build windows --release
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:ISCC" installer\otzaria.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: otzaria-windows-installer
+          path: installer/*.exe
+          if-no-files-found: error
