@@ -58,6 +58,7 @@ import 'package:otzaria/core/focus_repository.dart';
 import 'package:otzaria/core/windowing/app_window_keys.dart';
 import 'package:otzaria/widgets/selection/item_selection_container.dart';
 import 'package:otzaria/widgets/selection/pen_selection_gestures.dart';
+import 'package:otzaria/widgets/selection/touch_selection_handles.dart';
 import 'package:otzaria/widgets/text/rtl_selection_shortcuts.dart';
 import 'package:otzaria/widgets/text/selection_copy_shortcuts.dart';
 import 'package:otzaria/widgets/misc/app_menu_exports.dart';
@@ -692,6 +693,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
   }
 
   final GlobalKey<SelectableRegionState> _selectionRegionKey = GlobalKey();
+  late final _windowsTouchControls = WindowsTouchSelectionControls();
   late final FocusNode _selectionFocusNode;
 
   Map<String, int> _anchorStyles(TextBookLoaded state) {
@@ -862,8 +864,34 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         removePunctuation: state.commentaryRemovePunctuation,
         maxFontSize: widget.fontSize,
         onOpen: () => _openAnchorTarget(link),
+        onReportTarget: _reportTargetAction(state, link),
       );
     });
+  }
+
+  VoidCallback? _reportTargetAction(
+    TextBookLoaded state,
+    Link link, {
+    bool fromCommentary = false,
+  }) {
+    LinkTargetReportContext? linkContext;
+    if (!fromCommentary) {
+      linkContext = linkTargetReportContextForText(state, link);
+    } else if (widget.reportBook case final book?
+        when link.index1 > 0 && link.index2 > 0) {
+      final index = link.index1 - 1;
+      final line = index < widget.content.length ? widget.content[index] : null;
+      linkContext = LinkTargetReportContext(
+        sourceBook: book,
+        link: link,
+        sourceLine: line == '' ? null : line,
+      );
+    }
+    return ContextMenuUtils.linkTargetReportAction(
+      context: context,
+      linkContext: linkContext,
+      fontSize: widget.fontSize,
+    );
   }
 
   bool _handlePreviewTap(String url) {
@@ -1014,7 +1042,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     }
 
     final anchor = _anchorLinkFromUrl(url, state);
-    void show(Link link) {
+    void show(Link link, {Link? reportLink}) {
       LinkPreviewOverlay.show(
         context,
         link: link,
@@ -1024,6 +1052,11 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         removePunctuation: state.commentaryRemovePunctuation,
         maxFontSize: widget.fontSize,
         onOpen: () => _openAnchorTarget(link),
+        onReportTarget: _reportTargetAction(
+          state,
+          reportLink ?? link,
+          fromCommentary: anchor != null && widget.anchorLinksByLine != null,
+        ),
         onDismissed: anchor == null ? null : () => _setActiveAnchor(null, null),
       );
       if (anchor != null) _setActiveAnchor(anchor.line, anchor.index);
@@ -1033,7 +1066,9 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     if (source != null) {
       final heading = sectionHeadingFromUrl(url, widget.content);
       _dafHeadingPreview.resolve(source, heading, (link) {
-        if (_isCurrentSectionSource(url, heading)) show(link);
+        if (_isCurrentSectionSource(url, heading)) {
+          show(link, reportLink: source);
+        }
       });
       return;
     }
@@ -2251,6 +2286,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     Offset tapPosition,
     String? capturedText, {
     TextRange? lineRange,
+    RenderObject? reportRoot,
   }) {
     // גם לקישורים: linksByLine מכסה רק את חלון הטעינה סביב האזור הנראה.
     final section = widget.isMainText
@@ -2387,6 +2423,29 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
       text: capturedText ?? '',
     );
 
+    final reportSelection =
+        reportRoot == null || capturedText == null || widget.isBookNotesColumn
+        ? null
+        : liveRenderedLineSelection(
+            root: reportRoot,
+            globalPosition: tapPosition,
+            selectedText: capturedText,
+            lineRange: lineRange,
+          );
+    void reportError() => _openErrorReportDialog(
+      capturedText ?? '',
+      matchedRow: reportSelection == null ? null : index,
+      renderedSelection: reportSelection == null
+          ? null
+          : (
+              selection: reportSelection,
+              settings: _selectionRenderSettings(
+                state: state,
+                settingsState: context.read<SettingsBloc>().state,
+              ),
+            ),
+    );
+
     if (widget.isMainText) {
       final menuSelection = ReaderMenuSelection(
         sourceText,
@@ -2479,7 +2538,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
           bookmarkLabel: 'הוסף סימניה לקטע זה',
           onAddBookmark: () => addTextSectionBookmark(context, state, index),
           onReportError: (widget.reportBook ?? state.book).isOfficialLibraryBook
-              ? () => _openErrorReportDialog(capturedText ?? '')
+              ? reportError
               : null,
           copyParagraph: (
             enabled: index >= 0 && index < widget.content.length,
@@ -2570,7 +2629,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     entries.add(const AppContextMenuEntry.divider());
     final reportTargetBook = widget.reportBook ?? state.book;
     final onReportBookError = reportTargetBook.isOfficialLibraryBook
-        ? () => _openErrorReportDialog(capturedText ?? '')
+        ? reportError
         : null;
     entries.addAll([
       // לעמודת ההערות אין שורת אייקונים, ולכן "העתק" שלה נשאר ברשימה.
@@ -3056,7 +3115,12 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
       index == null ? null : (widget.sourceIndexForIndex?.call(index) ?? index);
 
   /// פתיחת דיאלוג דיווח על טעות בספר
-  void _openErrorReportDialog(String selectedText) {
+  void _openErrorReportDialog(
+    String selectedText, {
+    int? matchedRow,
+    ({RenderedLineSelection selection, RenderSettings settings})?
+    renderedSelection,
+  }) {
     final state = context.read<TextBookBloc>().state;
     if (state is! TextBookLoaded) return;
 
@@ -3066,7 +3130,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         ? widget.bookTitle!
         : state.book.title;
     final hadSelectedText = selectedText.trim().isNotEmpty;
-    final noteRow = _savedSelectedIndex;
+    final noteRow = matchedRow ?? _savedSelectedIndex;
     final noteHtml =
         widget.isBookNotesColumn &&
             noteRow != null &&
@@ -3147,6 +3211,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
           ? [?noteHtml]
           : state.content,
       reportBook: widget.reportBook,
+      renderedSelection: renderedSelection,
       reportNote: useNoteContext
           ? noteTarget?.contextText ?? reportSelectedText
           : null,
@@ -3473,6 +3538,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
                             materialTextSelectionHandleControls,
                           TargetPlatform.iOS =>
                             cupertinoTextSelectionHandleControls,
+                          TargetPlatform.windows => _windowsTouchControls,
                           _ => emptyTextSelectionControls,
                         },
                         // ביטול תפריט ברירת המחדל של Flutter - נשתמש רק ב-ContextMenuRegion
@@ -3997,6 +4063,7 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
                   tapPos,
                   currentSelectedText,
                   lineRange: hit?.lineRange,
+                  reportRoot: hit?.root ?? itemContext.findRenderObject(),
                 ),
               ];
             },
