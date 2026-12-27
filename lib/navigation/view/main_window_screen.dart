@@ -33,6 +33,8 @@ import 'package:otzaria/indexing/bloc/indexing_bloc.dart';
 import 'package:otzaria/indexing/bloc/indexing_event.dart';
 import 'package:otzaria/indexing/bloc/indexing_state.dart';
 import 'package:otzaria/attached_libraries/external_link_work_status.dart';
+import 'package:otzaria/search/seforim/seforim_backend.dart';
+import 'package:otzaria/search/seforim/seforim_index_work_status.dart';
 import 'package:otzaria/attached_libraries/repository/external_link_repository.dart';
 import 'package:otzaria/indexing/indexing_work_status.dart';
 import 'package:otzaria/indexing/indexing_resource_mode_listener.dart';
@@ -131,6 +133,7 @@ import 'package:otzaria/tabs/models/semantic_search_tab.dart';
 import 'package:otzaria/tabs/models/tab.dart';
 import 'package:otzaria/tabs/models/text_tab.dart';
 import 'package:otzaria/tabs/models/pdf_tab.dart';
+import 'package:otzaria/tabs/services/windows_jump_list_service.dart';
 import 'package:otzaria/plugins/bloc/plugin_system_bloc.dart';
 import 'package:otzaria/plugins/bloc/plugin_system_event.dart';
 import 'package:otzaria/plugins/bloc/plugin_system_state.dart';
@@ -168,6 +171,7 @@ import 'package:otzaria/tools/calendar/helpers/calendar_date_helpers.dart'
 import 'package:otzaria/tools/calendar/helpers/daf_yomi_navigation.dart'
     show openDafYomiBook;
 import 'package:otzaria/widgets/dialogs/dialog_teardown.dart';
+import 'package:otzaria/widgets/selection/offscreen_selection_toolbar.dart';
 
 /// פריט מאוחד לסרגל הניווט הראשי — מייצג תוסף או כלי-מובנה שהוצמד לסרגל.
 ///
@@ -284,6 +288,20 @@ bool externalActionRaisesWindow(
   required bool canOpenWindows,
 }) => action is! OpenNewWindowAction || !canOpenWindows;
 
+/// הכרטיסיה שקישור `open/tab` מבקש, לפי זהות או לפי מיקום בקישור הישן.
+@visibleForTesting
+int? resolveSwitchToTabIndex(
+  List<OpenedTab> tabs, {
+  required int? index,
+  String? key,
+}) {
+  if (key == null) {
+    return index != null && index >= 0 && index < tabs.length ? index : null;
+  }
+  final found = tabs.indexWhere((tab) => tab.runtimeId == key);
+  return found < 0 ? null : found;
+}
+
 /// האם למקד אוטומטית את שדה החיפוש בכניסה למסך הספרייה — במובייל המקלדת
 /// הייתה נפתחת בכל כניסה, כולל בחזרה מההגדרות, ומכסה חצי מסך.
 @visibleForTesting
@@ -335,8 +353,8 @@ class MainWindowScreenState extends State<MainWindowScreen>
   /// הסתרת הסרגלים בגלילה בטלפון (סרגל הקורא והסרגל התחתון).
   final _chromeAutoHide = ChromeAutoHideController();
 
-  /// המסך, הכרטיסיה והחלונית שבהם הסרגלים הוסתרו.
-  Object? _chromeAutoHideKey;
+  /// המסך האחרון שבו הוצגו הסרגלים.
+  Screen? _chromeAutoHideScreen;
 
   /// מפתחות החלון — נשלפים פעם אחת, כדי שיהיו זמינים גם מ-callback-ים מאוחרים.
   late final AppWindowKeys _windowKeys = AppWindowKeys.of(context);
@@ -697,6 +715,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
   StreamSubscription<Object?>? _semanticWorkStatusSub;
   SemanticWorkStatusReporter? _semanticWorkStatus;
   ExternalLinkWorkStatusReporter? _externalLinkWorkStatus;
+  SeforimIndexWorkStatusReporter? _seforimIndexWorkStatus;
 
   SemanticWorkStatusReporter _createSemanticWorkStatus() {
     final cubit = context.read<WorkStatusCubit>();
@@ -729,6 +748,11 @@ class MainWindowScreenState extends State<MainWindowScreen>
     final workStatus = context.read<WorkStatusCubit>();
     _externalLinkWorkStatus = ExternalLinkWorkStatusReporter(
       repository: ExternalLinkRepository.instance,
+      upsert: workStatus.upsert,
+      remove: workStatus.remove,
+    );
+    _seforimIndexWorkStatus = SeforimIndexWorkStatusReporter(
+      progress: SeforimBackend.instance.progress,
       upsert: workStatus.upsert,
       remove: workStatus.remove,
     );
@@ -811,6 +835,14 @@ class MainWindowScreenState extends State<MainWindowScreen>
           _windowKeys.id,
           _handleExternalActivationUriString,
           isVisible: AppWindowScope.controllerOf(context).isVisible,
+        );
+      }
+
+      // כרטיסיות שנטענו לפני שהמאזין נרשם לא היו מגיעות ל-Jump List.
+      if (mounted) {
+        WindowsJumpListService.instance.updateWindow(
+          _windowKeys.id,
+          context.read<TabsBloc>().state.tabs,
         );
       }
 
@@ -1412,10 +1444,14 @@ class MainWindowScreenState extends State<MainWindowScreen>
     final hasUnindexedBooks =
         !requiresManualReindex &&
         await _indexingRepository.hasUnindexedBooks(library);
+    final lostLibraryIndex =
+        !autoUpdateIndex && await _indexingRepository.lostLibraryIndex();
     if (!mounted || !context.mounted) {
       return;
     }
 
+    final userDocuments = _indexingRepository
+        .unindexedUserDocumentsAfterRebuild(library);
     final pendingReconciliation = _pendingHiddenReconciliation(
       library,
       onSettled: _onStartupIndexingSettled,
@@ -1425,6 +1461,8 @@ class MainWindowScreenState extends State<MainWindowScreen>
       autoUpdateIndex: autoUpdateIndex,
       hasUnindexedBooks: hasUnindexedBooks,
       hasPendingHiddenReconciliation: pendingReconciliation != null,
+      hasUnindexedUserDocuments: userDocuments.isNotEmpty,
+      lostLibraryIndex: lostLibraryIndex,
     );
 
     switch (decision) {
@@ -1456,6 +1494,18 @@ class MainWindowScreenState extends State<MainWindowScreen>
         }
         _tryStartDeferredStartupWork();
         return;
+      case StartupIndexingDecision.promptLibraryBuild:
+        if (await _showStartupManualReindexDialog(
+          context,
+          library,
+          reset: false,
+        )) {
+          _tryStartDeferredStartupWork();
+          return;
+        }
+        if (!mounted || !context.mounted) return;
+        if (userDocuments.isNotEmpty) continue refeedUserDocuments;
+        continue checkIndexStatus;
       case StartupIndexingDecision.startIndexing:
         _startupWorkGate.markIndexingDecisionResolved(expectIndexing: true);
         _tryStartDeferredStartupWork();
@@ -1463,6 +1513,19 @@ class MainWindowScreenState extends State<MainWindowScreen>
           StartIndexing(library, onSettled: _onStartupIndexingSettled),
         );
         return;
+      refeedUserDocuments:
+      case StartupIndexingDecision.refeedUserDocuments:
+        _startupWorkGate.markIndexingDecisionResolved(expectIndexing: true);
+        _tryStartDeferredStartupWork();
+        context.read<IndexingBloc>().add(
+          RunIndexing(
+            library,
+            books: userDocuments,
+            onSettled: _onStartupIndexingSettled,
+          ),
+        );
+        return;
+      checkIndexStatus:
       case StartupIndexingDecision.checkIndexStatus:
         _startupWorkGate.markIndexingDecisionResolved(expectIndexing: false);
         _tryStartDeferredStartupWork();
@@ -1494,10 +1557,12 @@ class MainWindowScreenState extends State<MainWindowScreen>
     _tryStartDeferredStartupWork();
   }
 
+  /// [reset] - האינדקס הקיים נמחק לפני הבנייה; אחרת אין אינדקס, רק בונים.
   Future<bool> _showStartupManualReindexDialog(
     BuildContext context,
-    library_model.Library library,
-  ) async {
+    library_model.Library library, {
+    bool reset = true,
+  }) async {
     if (_isShowingStartupManualReindexDialog) {
       return false;
     }
@@ -1507,16 +1572,22 @@ class MainWindowScreenState extends State<MainWindowScreen>
     try {
       final result = await showTwoActionsDialog(
         context: context,
-        title: 'נדרש איפוס אינדקס',
-        content: 'האינדקס הקיים אינו מעודכן ביחס לשינויים האחרונים בחיפוש. עד שתבצע איפוס ואינדוקס מחדש, ייתכן שחלק מיכולות החיפוש לא יעבדו כראוי.',
+        title: reset
+            ? 'נדרש איפוס אינדקס'
+            : context.settingsText('אינדקס החיפוש דורש בנייה מחדש'),
+        content: reset
+            ? 'האינדקס הקיים אינו מעודכן ביחס לשינויים האחרונים בחיפוש. עד שתבצע איפוס ואינדוקס מחדש, ייתכן שחלק מיכולות החיפוש לא יעבדו כראוי.'
+            : context.settingsText(
+                'האינדקס הקיים נבנה בגרסה קודמת של מנוע החיפוש, ויש לבנות אותו מחדש כדי לחפש. הבנייה רצה ברקע, וניתן להמשיך לעיין בספרים בינתיים.',
+              ),
         cancelText: 'אחר כך',
-        confirmText: 'אפס ועדכן',
+        confirmText: reset ? 'אפס ועדכן' : context.settingsText('בנה אינדקס'),
       );
       if (!mounted || !context.mounted || result != true) {
         return false;
       }
 
-      if (!await _indexingRepository.clearIndex()) {
+      if (reset && !await _indexingRepository.clearIndex()) {
         return false;
       }
       if (!mounted || !context.mounted) {
@@ -1579,6 +1650,17 @@ class MainWindowScreenState extends State<MainWindowScreen>
             message: rejectedMirror.reason,
           );
         }
+        return false;
+      }
+
+      // פריט ישן ב-Jump List שאין לו כרטיסיה תואמת לא מקפיץ את החלון לחינם.
+      if (action case SwitchToTabAction(:final index, :final key)
+          when resolveSwitchToTabIndex(
+                context.read<TabsBloc>().state.tabs,
+                index: index,
+                key: key,
+              ) ==
+              null) {
         return false;
       }
 
@@ -1758,12 +1840,15 @@ class MainWindowScreenState extends State<MainWindowScreen>
       case OpenToolsLauncherAction():
         ToolsLauncherController.instance.open();
         return true;
-      case SwitchToTabAction(:final index):
+      case SwitchToTabAction(:final index, :final key):
         final tabsBloc = context.read<TabsBloc>();
-        if (index < 0 || index >= tabsBloc.state.tabs.length) {
-          return false;
-        }
-        tabsBloc.add(SetCurrentTab(index));
+        final target = resolveSwitchToTabIndex(
+          tabsBloc.state.tabs,
+          index: index,
+          key: key,
+        );
+        if (target == null) return false;
+        tabsBloc.add(SetCurrentTab(target, targetTabId: key));
         context.read<NavigationBloc>().add(
           const NavigateToScreen(Screen.reading),
         );
@@ -2077,6 +2162,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
     _externalActivationService
       ?..detachWindow(_handleExternalActivationUriString)
       ..detachViewWindow(_windowKeys.id, _handleExternalActivationUriString);
+    WindowsJumpListService.instance.removeWindowTabs(_windowKeys.id);
     _calendarCubit.close();
     _removeTourOverlay();
     if (LibraryChangesNotes.instance.beforeAutoShow == _tourFinished) {
@@ -2089,6 +2175,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
     _readerLocationTracker?.dispose();
     _semanticWorkStatusSub?.cancel();
     _externalLinkWorkStatus?.dispose();
+    _seforimIndexWorkStatus?.dispose();
     pageController.dispose();
     super.dispose();
   }
@@ -2140,14 +2227,16 @@ class MainWindowScreenState extends State<MainWindowScreen>
 
   DateTime? _lastBackPressAt;
 
-  /// מעבר למסך או לכרטיסיה אחרים מציג את הסרגלים שהוסתרו בגלילה.
-  void _showChromeOnNewPage(
-    Screen screen,
-    (OpenedTab?, OpenedTab?) tabAndPane,
-  ) {
-    final key = (screen, tabAndPane);
-    if (key == _chromeAutoHideKey) return;
-    _chromeAutoHideKey = key;
+  /// מעבר למסך אחר מציג את הסרגלים שהוסתרו בגלילה.
+  void _showChromeOnNewPage(Screen screen) {
+    if (screen == _chromeAutoHideScreen) return;
+    _chromeAutoHideScreen = screen;
+    _showHiddenChrome();
+  }
+
+  /// מעבר לכרטיסיה או לחלונית אחרת מגיע מ-listener ולא מ-build: בחירה
+  /// ב-build בנתה מחדש את כל גוף המסך (כל העמודים) בכל החלפת כרטיסיה.
+  void _showHiddenChrome() {
     if (_chromeAutoHide.visible) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _chromeAutoHide.show();
@@ -2304,7 +2393,8 @@ class MainWindowScreenState extends State<MainWindowScreen>
   }
 
   /// עמוד חי מחוץ למסך אסור שיקבל פוקוס: מעבר Tab שנחת בו גלל אליו את
-  /// ה-PageView, והספרייה/ההגדרות הוצגו בתוך מסך העיון.
+  /// ה-PageView, והספרייה/ההגדרות הוצגו בתוך מסך העיון. גם סרגל הבחירה שלו
+  /// מוסר (issue #7959).
   @visibleForTesting
   static List<Widget> excludeOffscreenPagesFromFocus(
     List<Widget> pages,
@@ -2314,7 +2404,10 @@ class MainWindowScreenState extends State<MainWindowScreen>
       ExcludeFocus(
         key: pages[i].key,
         excluding: i != currentIndex,
-        child: pages[i],
+        child: OffscreenSelectionToolbarGuard(
+          offscreen: i != currentIndex,
+          child: pages[i],
+        ),
       ),
   ];
 
@@ -3863,6 +3956,20 @@ class MainWindowScreenState extends State<MainWindowScreen>
               }
             },
           ),
+          // מעבר כרטיסיה או חלונית מציג את הסרגלים שהוסתרו בגלילה.
+          BlocListener<TabsBloc, TabsState>(
+            listenWhen: (previous, current) =>
+                previous.currentTab != current.currentTab ||
+                previous.activePane != current.activePane,
+            listener: (_, _) => _showHiddenChrome(),
+          ),
+          // הכרטיסיות של החלון ב-Jump List של שורת המשימות (Windows; #7933).
+          BlocListener<TabsBloc, TabsState>(
+            listenWhen: (previous, current) =>
+                !identical(previous.tabs, current.tabs),
+            listener: (context, state) => WindowsJumpListService.instance
+                .updateWindow(_windowKeys.id, state.tabs),
+          ),
           // המטמון שייך לחלון ומקבל שינויי רשימה גם כשעמוד הכרטיסיות מוסתר.
           BlocListener<TabsBloc, TabsState>(
             listenWhen: (previous, current) =>
@@ -4167,15 +4274,7 @@ class MainWindowScreenState extends State<MainWindowScreen>
                                     // מידה 0 ולא הוצאה מהעץ — החלפת Row/Column
                                     // הורסת את ה-PageView וכל מסך (כולל WebView
                                     // של תוסף פתוח) נבנה מאפס בכל שינוי כיוון.
-                                    _showChromeOnNewPage(
-                                      state.currentScreen,
-                                      context.select(
-                                        (TabsBloc bloc) => (
-                                          bloc.state.currentTab,
-                                          bloc.state.activePane,
-                                        ),
-                                      ),
-                                    );
+                                    _showChromeOnNewPage(state.currentScreen);
                                     return ChromeAutoHideScope(
                                       controller: _chromeAutoHide,
                                       // טלפון בלבד: יש סרגל תחתון. לא עם קורא

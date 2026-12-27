@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:bloc_test/bloc_test.dart';
+import 'package:otzaria/search/models/search_engine_types.dart';
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -36,6 +37,7 @@ import 'package:otzaria/search/active_lexical_searches.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/search/bloc/search_bloc.dart';
 import 'package:otzaria/search/search_defaults.dart';
+import 'package:otzaria/search/search_dialog_query.dart';
 import 'package:otzaria/search/in_book_search_settings.dart';
 import 'package:otzaria/search/view/in_book_advanced_search_dialog.dart';
 import 'package:otzaria/search/view/full_text_settings_widgets.dart';
@@ -49,8 +51,6 @@ import 'package:otzaria/tabs/models/searching_tab.dart';
 import 'package:otzaria/theme/app_seed_colors.dart';
 import 'package:otzaria/theme/app_theme_data.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
-import 'package:otzaria_search_engine/otzaria_search_engine.dart'
-    show ResultsOrder, SearchScope, WordMatchMode;
 
 import '../support/golden_fonts.dart';
 import '../support/search_engine_test_init.dart';
@@ -492,6 +492,89 @@ Future<void> main() async {
         expect(tester.widget<FilterChip>(row('tmp')).selected, isFalse);
       },
     );
+
+    testWidgets('bookCategories: שורה וכפתור לפי ההיקף, גם במעבר בין מצבים', (
+      tester,
+    ) async {
+      const filter = {
+        'bookCategories': ['/הלכה'],
+      };
+      registry.registerPayload('test.plugin', {
+        'id': 'halacha',
+        'type': 'checkbox',
+        'title': 'חפש גם בשו"ת',
+        'visibleInModes': ['exact', 'fuzzy'],
+        ...filter,
+      });
+      addTearDown(registry.dispose);
+      final fields = PluginSearchFieldActionsRegistry.instance;
+      fields.registerPayload('test.plugin', {
+        'id': 'halacha-field',
+        'title': 'כפתור הלכה',
+        'fields': ['fullText'],
+        ...filter,
+      });
+      addTearDown(() => fields.removeAll('test.plugin'));
+
+      final halacha = Category(
+        title: 'הלכה',
+        description: '',
+        shortDescription: '',
+        order: 0,
+        subCategories: [],
+        books: [],
+        parent: null,
+      );
+      halacha.subCategories.add(
+        Category(
+          title: 'טור',
+          description: '',
+          shortDescription: '',
+          order: 0,
+          subCategories: [],
+          books: [],
+          parent: halacha,
+        ),
+      );
+      await pumpDialog(
+        tester,
+        const ValueKey('first'),
+        library: Library(categories: [halacha]),
+      );
+      await _openMoreOptions(tester);
+      Future<void> setScope(Set<String> scope) async {
+        tester
+            .widget<SearchScopeMenuButton>(find.byType(SearchScopeMenuButton))
+            .onChanged(scope);
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> setMode(String label) async {
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+      }
+
+      void expectShown({required bool row_, required bool button}) {
+        expect(row('halacha'), row_ ? findsOneWidget : findsNothing);
+        expect(
+          find.byTooltip('כפתור הלכה'),
+          button ? findsOneWidget : findsNothing,
+        );
+      }
+
+      // כל הספרייה אינה חיפוש בהלכה.
+      expectShown(row_: false, button: false);
+      await setScope({'/הלכה/טור'});
+      expectShown(row_: true, button: true);
+      await setMode(SearchMode.advanced.shortLabel);
+      expectShown(row_: false, button: true);
+      await setMode(SearchMode.exact.shortLabel);
+      // מעבר מצב מקפל את "אפשרויות נוספות".
+      await _openMoreOptions(tester);
+      expectShown(row_: true, button: true);
+      await setScope({'/הלכה', '/תנ"ך'});
+      expectShown(row_: false, button: false);
+    });
 
     testWidgets('הקשר לכפתור תוסף בשדה: בקשת החיפוש הנוכחית ובחירות השורות', (
       tester,
@@ -2407,7 +2490,7 @@ Future<void> main() async {
     late _PopCounter popCounter;
 
     /// דף "בית" ומעליו דיאלוג "עריכת חיפוש" במצב מתקדם, כמו במסך התוצאות.
-    Future<void> openEditDialog(WidgetTester tester) async {
+    Future<void> openEditDialog(WidgetTester tester, {int? distance}) async {
       final historyBloc = MockHistoryBloc();
       final indexingBloc = MockIndexingBloc();
       final navigationBloc = MockNavigationBloc();
@@ -2434,6 +2517,9 @@ Future<void> main() async {
       );
       editedTab = SearchingTab('חיפוש', 'חכמה');
       editedTab.searchBloc.add(SetSearchMode(SearchMode.advanced));
+      if (distance != null) {
+        editedTab.searchBloc.add(UpdateDistanceWithoutSearch(distance));
+      }
       popCounter = _PopCounter();
       addTearDown(() async {
         await tester.binding.setSurfaceSize(null);
@@ -2550,6 +2636,50 @@ Future<void> main() async {
       },
       skip: !engineReady,
     );
+
+    // issue #7966: "חיפוש" בסרגל הצד פותח דיאלוג חדש לפי ההקלדה האחרונה
+    // וזיכרון הסשן. חיפוש ערוך שהוגש הוא החיפוש האחרון — עם המרווח שלו.
+    testWidgets('הגשת עריכה הופכת אותה לחיפוש האחרון (issue #7966)', (
+      WidgetTester tester,
+    ) async {
+      await SearchDialogQuery.saveLastTyping('דרך ארץ קדמה לתורה');
+      await openEditDialog(tester, distance: 6);
+      await tester.enterText(queryField, 'דרך ארץ קדמה');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('חפש'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SearchDialog), findsNothing);
+      expect(SearchDialogQuery.loadLastTyping(), 'דרך ארץ קדמה');
+      expect(SearchDefaults.initialModeForNewSearch(), SearchMode.advanced);
+      expect(
+        SearchDefaults.initialDistanceForNewSearch(SearchMode.advanced),
+        6,
+      );
+    }, skip: !engineReady);
+
+    testWidgets('עריכה שנסגרה בלי חיפוש אינה דורסת את החיפוש האחרון', (
+      WidgetTester tester,
+    ) async {
+      await SearchDialogQuery.saveLastTyping('דרך ארץ קדמה לתורה');
+      final distanceBefore = SearchDefaults.initialDistanceForNewSearch(
+        SearchMode.advanced,
+      );
+      await openEditDialog(tester, distance: distanceBefore + 3);
+      await tester.enterText(queryField, 'קדמה לתורה');
+      await tester.pumpAndSettle();
+
+      Navigator.of(tester.element(find.byType(SearchDialog))).pop();
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SearchDialog), findsNothing);
+      expect(SearchDialogQuery.loadLastTyping(), 'דרך ארץ קדמה לתורה');
+      expect(
+        SearchDefaults.initialDistanceForNewSearch(SearchMode.advanced),
+        distanceBefore,
+      );
+    }, skip: !engineReady);
 
     testWidgets('Enter בשדה מחיל את השאילתה על כותרת הטאב הנערך', (
       WidgetTester tester,

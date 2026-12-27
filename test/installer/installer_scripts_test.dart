@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/core/app_paths.dart';
+import 'package:otzaria/library_update/mirror/library_mirror.dart';
 import 'package:otzaria/plugins/services/bundled_plugin_seed_service.dart';
 import 'package:otzaria/plugins/services/plugin_protocol_registration_service.dart';
 import 'package:otzaria/semantic_search/models/semantic_import_layout.dart';
@@ -283,19 +284,53 @@ void main() {
 
   group('offline_install.marker — המתקין קובע מצב מנותק (issue #6996)', () {
     for (final name in _scripts) {
-      test('$name: המסמן נכתב לפי אותה בדיקת רשת של חנות התוספים', () {
+      test('$name: המסמן נכתב רק כשאין רשת, לא כשהאתר לא ענה 200', () {
         final script = _script(name);
         expect(
           _section(script, 'Files'),
           contains('Check: OtzariaSiteReachable'),
-          reason: 'חנות התוספים מועתקת רק כשיש רשת — זו הבדיקה הקיימת',
+          reason: 'חנות התוספים מועתקת רק כשהאתר עצמו עונה',
         );
         final match = RegExp(
           r'offline_install\.marker.*?Check:\s*(.+)$',
           multiLine: true,
         ).firstMatch(_section(script, 'INI'));
         expect(match, isNotNull, reason: 'אין רשומת [INI] למסמן');
-        expect(_squeeze(match!.group(1)!), 'not OtzariaSiteReachable');
+        expect(_squeeze(match!.group(1)!), 'InstalledWithoutNetwork');
+
+        // חסימה של מסנן (418), תקלה באתר (503) וכשל TLS אינם ניתוק: רק
+        // היעדר תשובה (0) גם מהאתר וגם מכתובת בלי TLS (issue #7934).
+        expect(
+          _routine(
+            script,
+            'function InstalledWithoutNetwork()',
+          ).replaceAll(RegExp(r'\s+'), ' '),
+          matches(
+            r'if not OtzariaSiteReachable\(\) and \(OtzariaSiteStatus = 0\) then '
+            r"NetworkMissing := HttpStatus\('http://[^']+', True\) = 0; end; "
+            r'Result := NetworkMissing;',
+          ),
+        );
+        expect(script, contains('NetworkProbeTimeoutSeconds = 8;'));
+        expect(
+          _routine(script, 'function HttpStatus('),
+          allOf(
+            contains('NetworkProbeTimeoutSeconds * 1000'),
+            contains("Request.Open('HEAD', Url, True);"),
+            contains('Request.Option(WinHttpOptionEnableRedirects) := False;'),
+            contains('Request.WaitForResponse(NetworkProbeTimeoutSeconds)'),
+            contains('Request.Abort();'),
+            contains("Request.Open('GET', Url, False);"),
+            contains('Result := Request.Status;'),
+          ),
+        );
+        expect(
+          _squeeze(_routine(script, 'function OtzariaSiteReachable()')),
+          allOf(
+            contains("HttpStatus('https://otzaria.org/', False)"),
+            contains('Result := OtzariaSiteStatus = 200;'),
+          ),
+        );
       });
 
       test('$name: מסמן מהתקנה קודמת נמחק בכל התקנה', () {
@@ -773,6 +808,48 @@ void main() {
         contains(
           "ExtractFileDir(GetLibraryBooksPath()) + "
           "'\\$kSemanticImportFolderName'",
+        ),
+      );
+    });
+  });
+
+  group('סט OXV ישן לצד המתקין', () {
+    for (final name in _scripts) {
+      test('$name: semantic-import מועתק רק כשהמנוע יודע להתקין ממנו', () {
+        final script = _script(name);
+        final line =
+            _squeeze(
+                  _sections(script, 'Files').join().replaceAll('\\\n', ' '),
+                )
+                .split('\n')
+                .singleWhere(
+                  (l) =>
+                      l.startsWith('Source:') &&
+                      l.contains(kSemanticImportFolderName),
+                );
+        expect(line, endsWith('Check: HasEngineVectors'));
+        expect(
+          _routine(script, 'function HasEngineVectors('),
+          allOf(
+            contains(
+              "'{src}\\$kSemanticImportFolderName\\"
+              "${LibraryMirror.indexFileName}'",
+            ),
+            contains(
+              "'{src}\\$kSemanticImportFolderName\\"
+              "$kSemanticImportVectorsFolderName\\${kSemanticKeyAssets.first}'",
+            ),
+          ),
+        );
+      });
+    }
+
+    test('$_regular: תיקייה שלא תועתק אינה דורשת מיקום ספרייה', () {
+      expect(
+        _routine(_script(_regular), 'function NextButtonClick('),
+        allOf(
+          contains('HasLibraryPayload := HasEngineVectors()'),
+          isNot(contains(kSemanticImportFolderName)),
         ),
       );
     });
@@ -1621,6 +1698,27 @@ void main() {
           'procedure UiCancelButtonClick(',
         );
         expect(cancel, contains('if UiClosing then'));
+      });
+    }
+  });
+
+  group('ה-DLL של מנוע החיפוש הישן', () {
+    const postInstall = {
+      _regular: 'if CurStep = ssPostInstall then',
+      _full: 'if CurStep <> ssPostInstall then',
+    };
+    for (final name in _scripts) {
+      test('$name: נמחק בשדרוג, רק אחרי שהקבצים החדשים הותקנו', () {
+        final body = _routine(_script(name), 'procedure CurStepChanged(');
+        final delete = body.indexOf(
+          r"DeleteFile(ExpandConstant('{app}\search_engine.dll'));",
+        );
+        expect(delete, greaterThan(body.indexOf(postInstall[name]!)));
+        expect(
+          _section(_script(name), 'InstallDelete'),
+          isNot(contains('search_engine.dll')),
+          reason: 'מחיקה לפני ההתקנה משאירה התקנה שבוטלה בלי חיפוש',
+        );
       });
     }
   });

@@ -119,6 +119,7 @@
 | זיהוי הספר של תוצאה מול הקטלוג (מפתח האינדקס + אימות כותרת) | `test/search/search_result_book_resolution_test.dart` |
 | פתיחת תוצאה מאינדקס שאינו מסונכרן (מסלול הלחיצה) | `test/search/search_result_stale_index_open_test.dart` |
 | שקילות מנוע ↔ הדגשה במרווח בין מילים | `test/search/highlight_engine_distance_parity_test.dart` |
+| חיפוש אמיתי מול ספרייה קטנה (seforim.db ואינדקס זמניים, לשימוש בטסטים חדשים) | `test/support/seforim_test_library.dart` |
 | הדגשה במדיניות התאמה — רק בשורות שהמנוע החזיר | `test/utils/highlight_match_policy_test.dart` |
 | שימור קונפיגורציית החיפוש בשכפול/שחזור טאב ובשמירה ל-JSON | `test/tabs/models/tab_search_state_clone_test.dart` |
 | איחוד התוצאות וטווח הקרבה ב-JSON של טאב החיפוש | `test/tabs/models/searching_tab_json_config_test.dart` |
@@ -250,6 +251,7 @@
 | דגל שינויים שלא נשמרו בתוסף (`ui.setUnsavedChanges`, רגיסטרי, שומר סגירת כרטיסיה) | `test/plugins/bridge/plugin_bridge_set_unsaved_changes_test.dart`, `test/plugins/services/plugin_unsaved_changes_registry_test.dart`, `test/tabs/utils/confirm_close_tabs_test.dart` |
 | תוסף ללא ממשק (`headless`: מניפסט, אימות חוסם, המעטפת הווירטואלית) | `test/plugins/services/plugin_headless_test.dart`, `test/tools/tool_catalog_test.dart` |
 | Plugin permission enforcement / rate limiting | `test/plugins/bridge/plugin_bridge_handler_test.dart` |
+| שערי הרשת של WebView התוסף (ניווט ובקשות לאתר חסום, 204 למסמך של המסגרת הראשית מול 403 לכל בקשה אחרת, ההודעה בחלון של הלשונית, חסימה שקטה בשער הניווט ב־WPE עקב סיווג מסגרות לא ודאי) | `test/plugins/view/plugin_blocked_website_test.dart`, `test/plugins/view/plugin_tab_page_entrypoint_test.dart` |
 | קיצורי ניווט של התוכנה בתוך WebView של תוסף (רשימה מוזרקת, תפיסה ב-JS, הזרקה לצינור המקלדת) | `test/plugins/services/plugin_host_shortcuts_test.dart`, `test/plugins/view/plugin_host_shortcut_script_test.dart` |
 | Plugin highlights / reader section tracking | `test/plugins/services/plugin_highlight_registry_test.dart`, `…reader_section_content_tracker_test.dart`, `…reader_section_sync_gate_test.dart` |
 | Plugin foreground suspend/resume | `test/plugins/services/plugin_runtime_dispatcher_test.dart` |
@@ -349,6 +351,7 @@
 | עמידות סריקה לקובץ פגום (§76) | `test/migration/generator_corrupted_file_test.dart` |
 | אינטגרציה: סריקת תיקייה לכל הפורמטים → DB → פתיחה → זיהוי שינוי | `test/migration/sync/file_sync_document_formats_test.dart` |
 | ייבוא ספרים בכל קידוד לתוך SQLite (סריקה→שורות→TOC) | `test/migration/sync/file_sync_text_encodings_test.dart` |
+| כשלי סריקה בתיקיות האישיות (`user_scan_failure`: קובץ שנכשל ולא השתנה לא נסרק ולא מדווח שוב) | `test/migration/sync/file_sync_scan_failures_test.dart` |
 
 ### `test/tabs/`
 

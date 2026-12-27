@@ -110,6 +110,7 @@ import 'package:otzaria/plugins/utils/plugin_toolbar_actions.dart';
 import 'package:otzaria/plugins/services/context_menu_registry.dart';
 import 'package:otzaria/plugins/services/plugin_runtime_dispatcher.dart';
 import 'package:otzaria/plugins/utils/plugin_context_menu_entries.dart';
+import 'package:otzaria/plugins/utils/plugin_filter_book_resolver.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/search/in_book_search_settings.dart';
 import 'package:otzaria/text_book/view/selection/plugin_selection_payload.dart';
@@ -148,6 +149,13 @@ const String _viewModePage = 'page';
 const String _viewModeFixed = 'fixed';
 // פעולה (לא מצב תצוגה): פתיחת כרטיסיית מפרשים נפרדת
 const String _actionOpenCommentatorsTab = 'open_commentators_tab';
+
+/// כרטיסיית מפרשים מוצעת אלא אם הטעינה הסתיימה ולספר אין אף מפרש (#7847).
+/// בזמן הטעינה הפריט נשאר, כדי שלא יהבהב בספר שיש בו מפרשים.
+bool _offersCommentatorsTab(TextBookLoaded state) =>
+    !state.commentatorsLoaded ||
+    !state.commentatorsLoadSucceeded ||
+    state.availableCommentators.isNotEmpty;
 
 /// האם רענון הספרייה [libState] שינה את תוכן ספר אישי [book] או את כותרותיו.
 bool _userBookChangedByLibraryReload(TextBook book, LibraryState libState) {
@@ -331,8 +339,8 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     });
 
     // האזנה לקיצורי הניווט הגלובליים (קטע/דף-פרק קודם והבא).
-    widget.tab.navPreviousSegmentNotifier.addListener(_onNavPreviousSegment);
-    widget.tab.navNextSegmentNotifier.addListener(_onNavNextSegment);
+    widget.tab.navPreviousSegmentNotifier.addListener(_onPreviousSegmentKey);
+    widget.tab.navNextSegmentNotifier.addListener(_onNextSegmentKey);
     widget.tab.navPreviousTocNotifier.addListener(_onNavPreviousToc);
     widget.tab.navNextTocNotifier.addListener(_onNavNextToc);
     widget.tab.navPreviousTopTocNotifier.addListener(_onNavPreviousTopToc);
@@ -781,8 +789,8 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     // ביטול רישום ה-FocusNode מ-FocusRepository (שימוש בהפניה שנשמרה)
     _focusRepository?.unregisterBookContentFocusNode(_bookContentFocusNode);
 
-    widget.tab.navPreviousSegmentNotifier.removeListener(_onNavPreviousSegment);
-    widget.tab.navNextSegmentNotifier.removeListener(_onNavNextSegment);
+    widget.tab.navPreviousSegmentNotifier.removeListener(_onPreviousSegmentKey);
+    widget.tab.navNextSegmentNotifier.removeListener(_onNextSegmentKey);
     widget.tab.navPreviousTocNotifier.removeListener(_onNavPreviousToc);
     widget.tab.navNextTocNotifier.removeListener(_onNavNextToc);
     widget.tab.navPreviousTopTocNotifier.removeListener(_onNavPreviousTopToc);
@@ -1223,7 +1231,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     if (forward == null) return null;
     return historyTooltip(
       context,
-      refFromTocList(forward.line, state.tableOfContents),
+      widget.tab.describeReadingAnchor(state, forward),
       'מעבר קדימה',
       'מעבר קדימה אל {place}',
     );
@@ -1249,7 +1257,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
           widget: ReaderBackButton(
             lines: widget.tab.lines,
             describe: (anchor) =>
-                refFromTocList(anchor.line, state.tableOfContents),
+                widget.tab.describeReadingAnchor(state, anchor),
             compact: AppDensity.of(context).isCompact,
           ),
         ),
@@ -1623,13 +1631,17 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
               onPressed: () =>
                   _onViewModeSelected(context, state, _viewModeFixed),
             ),
-          ActionButtonData(
-            widget: const SizedBox.shrink(),
-            icon: FluentIcons.open_24_regular,
-            tooltip: 'פתח כרטיסיית מפרשים',
-            onPressed: () =>
-                _onViewModeSelected(context, state, _actionOpenCommentatorsTab),
-          ),
+          if (_offersCommentatorsTab(state))
+            ActionButtonData(
+              widget: const SizedBox.shrink(),
+              icon: FluentIcons.open_24_regular,
+              tooltip: 'פתח כרטיסיית מפרשים',
+              onPressed: () => _onViewModeSelected(
+                context,
+                state,
+                _actionOpenCommentatorsTab,
+              ),
+            ),
         ],
       ),
 
@@ -2138,11 +2150,12 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
                 ? OtzariaIcons.book_open_tzurat_hadaf_24_filled
                 : OtzariaIcons.book_open_tzurat_hadaf_24_regular,
           ),
-        const AppMenuEntry(
-          value: _actionOpenCommentatorsTab,
-          label: 'פתח כרטיסיית מפרשים',
-          icon: FluentIcons.open_24_regular,
-        ),
+        if (_offersCommentatorsTab(state))
+          const AppMenuEntry(
+            value: _actionOpenCommentatorsTab,
+            label: 'פתח כרטיסיית מפרשים',
+            icon: FluentIcons.open_24_regular,
+          ),
       ],
     );
   }
@@ -2308,15 +2321,18 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     if (state is TextBookLoaded) action(state);
   }
 
-  void _onNavPreviousSegment() => _runNavigation(
+  void _onPreviousSegmentKey() => _onNavPreviousSegment(selectFirst: true);
+  void _onNextSegmentKey() => _onNavNextSegment(selectFirst: true);
+
+  void _onNavPreviousSegment({bool selectFirst = false}) => _runNavigation(
     (state) => state.showFixedPageView
         ? DafReaderCommands.forTab(widget.tab)?.previousPage()
-        : _scrollToPreviousLine(state),
+        : _scrollByLines(state, -1, selectFirst: selectFirst),
   );
-  void _onNavNextSegment() => _runNavigation(
+  void _onNavNextSegment({bool selectFirst = false}) => _runNavigation(
     (state) => state.showFixedPageView
         ? DafReaderCommands.forTab(widget.tab)?.nextPage()
-        : _scrollToNextLine(state),
+        : _scrollByLines(state, 1, selectFirst: selectFirst),
   );
   Future<void> _onNavChapter({required bool forward}) async {
     final chapters = _chapters;
@@ -2376,14 +2392,13 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     ),
   );
 
-  void _scrollToPreviousLine(TextBookLoaded state) => _scrollByLines(state, -1);
-
-  void _scrollToNextLine(TextBookLoaded state) => _scrollByLines(state, 1);
-
-  /// שורת מקור אחת בכל לחיצה, והיעד נבחר (המפרשים נפתחים עליו). ממשיכים
-  /// מהקטע הנבחר כשהוא על המסך, ואחרת ממיקום הקריאה. המיקום מתעדכן ליעד מיד,
-  /// ולכן לחיצות רצופות ממשיכות ממנו גם לפני שהגלילה נחתה.
-  void _scrollByLines(TextBookLoaded state, int delta) {
+  /// מתקדמים מהבחירה הגלויה או ממיקום הקריאה. כש-[selectFirst] פעיל ואין
+  /// בחירה גלויה, החץ הראשון בוחר את הקטע שבמיקום הקריאה בלי לגלול.
+  void _scrollByLines(
+    TextBookLoaded state,
+    int delta, {
+    bool selectFirst = false,
+  }) {
     if (PluginTextReaderRegistry.instance.usesPlugin(widget.tab)) {
       PluginTextReaderRegistry.instance.command(
         widget.tab,
@@ -2395,12 +2410,17 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     if (state.content.isEmpty) return;
     final selected = state.selectedIndex;
     final visible = widget.tab.lines.position.value?.visibleLines;
-    final current = selected != null && (visible?.contains(selected) ?? false)
-        ? selected
-        : widget.tab.index;
-    final target = (current + delta).clamp(0, state.content.length - 1);
-    if (target == current) return;
+    final onSelected =
+        selected != null && (visible?.contains(selected) ?? false);
+    final current = onSelected ? selected : widget.tab.index;
+    final selectCurrent = selectFirst && !onSelected;
+    final target = (current + (selectCurrent ? 0 : delta)).clamp(
+      0,
+      state.content.length - 1,
+    );
+    if (!selectCurrent && target == current) return;
     context.read<TextBookBloc>().add(UpdateSelectedIndex(target));
+    if (selectCurrent) return;
     unawaited(
       widget.tab.lines.scrollToLine(
         target,
@@ -2581,20 +2601,27 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
 
     final tooltip = open != null ? 'הסתר את $title' : 'הצג את $title לצד הספר';
     void toggle() => unawaited(_toggleCompanionBook(open));
+    final label = companionLabelOf(title);
+    final compact = AppDensity.of(context).isCompact;
     return ActionButtonData(
       widget: BarButton.icon(
         tooltip: tooltip,
         icon: FluentIcons.split_vertical_24_regular,
-        label: companionLabelOf(title),
+        label: label,
         selected: open != null,
-        compact: AppDensity.of(context).isCompact,
+        compact: compact,
         onPressed: toggle,
       ),
       icon: FluentIcons.split_vertical_24_regular,
       tooltip: tooltip,
       actionId: ToolbarActionId.companionBook,
-      // The label makes it wider than an icon button.
-      toolbarWidth: 132,
+      // התווית (מודגשת כשבן הזוג פתוח) רחבה מכפתור אייקון (#7967).
+      toolbarWidth: BarButton.labeledToolbarWidth(
+        context,
+        label,
+        compact: compact,
+        selected: open != null,
+      ),
       onPressed: toggle,
     );
   }
@@ -2631,19 +2658,24 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     final label = state.book.title == 'טור' ? 'שולחן ערוך' : 'טור';
     final tooltip = 'פתח את $label באותו סימן';
     void open() => unawaited(_openTurShulchanAruchPair());
+    final compact = AppDensity.of(context).isCompact;
     return ActionButtonData(
       widget: BarButton.icon(
         tooltip: tooltip,
         icon: FluentIcons.book_open_24_regular,
         label: label,
-        compact: AppDensity.of(context).isCompact,
+        compact: compact,
         onPressed: open,
       ),
       icon: FluentIcons.book_open_24_regular,
       tooltip: tooltip,
       // Neither book has a companion pane, so they share its slot.
       actionId: ToolbarActionId.companionBook,
-      toolbarWidth: 132,
+      toolbarWidth: BarButton.labeledToolbarWidth(
+        context,
+        label,
+        compact: compact,
+      ),
       onPressed: open,
     );
   }
@@ -3042,7 +3074,8 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
   }
 
   Widget _buildSearchView(TextBookLoaded state) {
-    final repository = context.read<TextBookBloc>().repository;
+    final bloc = context.read<TextBookBloc>();
+    final repository = bloc.repository;
     final book = state.book;
     final inputs = (
       book,
@@ -3065,8 +3098,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     return _searchView = TextBookSearchView(
       key: _searchViewKey,
       focusNode: textSearchFocusNode,
-      contentLoader: () async =>
-          splitContentLines(await repository.getBookContent(book)),
+      contentLoader: () => bloc.loadSearchContent(book),
       lines: widget.tab.lines,
       // הוא מעביר את טקסט החיפוש מה-state הנוכחי אל תוך רכיב החיפוש
       initialQuery: state.searchText,
@@ -3697,10 +3729,7 @@ Future<void> _dispatchContextMenuShortcut({
       : 'reader-selection';
   if (resolved == null ||
       !resolved.item.contexts.contains(contextName) ||
-      !resolved.root.showsForBook(
-        bookType: PluginBookIdentity.typeOf(state.book),
-        bookSource: PluginBookIdentity.sourceOf(state.book),
-      )) {
+      !resolved.root.bookFilter.allows(pluginFilterBookOf(state.book))) {
     UiSnack.showError(PluginMessages.contextMenuActionUnavailableHere);
     return;
   }

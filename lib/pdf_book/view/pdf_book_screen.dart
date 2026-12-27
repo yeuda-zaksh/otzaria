@@ -1,3 +1,4 @@
+import 'package:otzaria/core/external_link_launcher.dart';
 import 'package:otzaria/widgets/navigation/book_view_fit_action.dart';
 import 'package:otzaria/utils/navigation/talmud_bavli_open_format.dart';
 import 'package:otzaria/pdf_book/view/book_view_turn_button.dart';
@@ -24,9 +25,11 @@ import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:otzaria_icons/otzaria_icons.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:otzaria/widgets/misc/app_selection_area.dart';
 import 'package:otzaria/widgets/misc/app_menu_exports.dart';
 import 'package:otzaria/bookmarks/bloc/bookmark_bloc.dart';
+import 'package:otzaria/bookmarks/bloc/bookmark_state.dart';
+import 'package:otzaria/bookmarks/view/bookmark_screen.dart';
+import 'package:otzaria/bookmarks/models/bookmark.dart';
 import 'package:otzaria/core/messages/notes_messages.dart';
 import 'package:otzaria/core/messages/pdf_messages.dart';
 import 'package:otzaria/core/ui_snack.dart';
@@ -107,8 +110,6 @@ import 'package:otzaria/utils/text/ref_helper.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import 'pdf_search_screen.dart';
-
-import 'package:url_launcher/url_launcher.dart';
 
 import 'pdf_outlines_screen.dart';
 
@@ -240,6 +241,11 @@ class _PdfBookScreenState extends State<PdfBookScreen>
   /// פעולות החיפוש של לשוניות החלונית — מוזנות לסרגל שבסרגל העליון.
   final NavPanelSearchHost _searchHost = NavPanelSearchHost();
   int _currentLeftPaneTabIndex = 0;
+
+  /// לשונית "סימניות בספר זה" קיימת רק כשיש לספר הזה סימניות (#4453).
+  bool _hasBookmarks = false;
+  StreamSubscription<BookmarkState>? _bookmarksSub;
+  WorkspaceScope _bookmarkScope = WorkspaceScope.all;
 
   /// לשונית החיפוש נבחרה בפתיחת הספר (מתוצאת חיפוש) ולא בהקשה של המשתמש.
   bool _searchTabAutoSelected = false;
@@ -464,14 +470,15 @@ class _PdfBookScreenState extends State<PdfBookScreen>
     if (query.isEmpty || _searchViewKey.currentState != null) {
       return;
     }
-    _leftPaneTabController!.index = 1;
+    _leftPaneTabController!.index = _searchTabIndex;
     setState(() {});
   }
 
   void _ensureSearchTabIsActive() {
     _setLeftPaneVisibility(true);
-    if (_leftPaneTabController != null && _leftPaneTabController!.index != 1) {
-      _leftPaneTabController!.animateTo(1);
+    if (_leftPaneTabController != null &&
+        _leftPaneTabController!.index != _searchTabIndex) {
+      _leftPaneTabController!.animateTo(_searchTabIndex);
     }
     _searchFieldFocusNode.requestFocus();
   }
@@ -650,6 +657,8 @@ class _PdfBookScreenState extends State<PdfBookScreen>
       widget.tab.pageNumber = 1;
     }
     _initialPageNumber = widget.tab.pageNumber;
+    // pageNumber כבר כולל את היעד הממתין.
+    widget.tab.takePendingPageJump();
     pdfController = PdfViewerController();
     widget.tab.pdfViewerController = pdfController;
     _searchIndexRestorer = PdfSearchIndexRestorer(
@@ -746,15 +755,16 @@ class _PdfBookScreenState extends State<PdfBookScreen>
     });
 
     pdfController.addListener(_onPdfViewerControllerUpdate);
+    _watchBookBookmarks();
     if (widget.tab.searchText.isNotEmpty) {
-      _currentLeftPaneTabIndex = 1;
+      _currentLeftPaneTabIndex = _searchTabIndex;
       _searchTabAutoSelected = true;
     } else {
-      _currentLeftPaneTabIndex = 0;
+      _currentLeftPaneTabIndex = _navTabIndex;
     }
 
     _leftPaneTabController = TabController(
-      length: 3, // חזרה ל-3: ניווט, חיפוש, דפים (ללא מפרשים)
+      length: _leftPaneTabCount,
       vsync: this,
       initialIndex: _currentLeftPaneTabIndex,
       animationDuration: AppMotion.tabSwitch,
@@ -854,6 +864,9 @@ class _PdfBookScreenState extends State<PdfBookScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _bookmarkScope = WorkspaceScope.of(context, listen: true);
+    final bookmarks = context.read<BookmarkBloc?>();
+    if (bookmarks != null) _updateBookBookmarks(bookmarks.state);
     final isFirstResolution = !_didResolveDependencies;
     _didResolveDependencies = true;
     if (!NavPanelSearch.shouldMarkActiveTab(
@@ -875,10 +888,70 @@ class _PdfBookScreenState extends State<PdfBookScreen>
         ModalRoute.of(context)?.isCurrent == false) {
       return;
     }
-    if (_leftPaneTabController!.index == 0 && NavPanelSearch.isWide(context)) {
-      _navigationFieldFocusNode.requestFocus();
-    } else if (_leftPaneTabController!.index == 1) {
+    final index = _leftPaneTabController!.index;
+    if (index == _searchTabIndex) {
       _searchFieldFocusNode.requestFocus();
+    } else if (!NavPanelSearch.isWide(context)) {
+      return;
+    } else if (index == _navTabIndex) {
+      _navigationFieldFocusNode.requestFocus();
+    } else if (_hasBookmarks && index == 0) {
+      _searchHost.openCollapsibleSearch(index);
+    }
+  }
+
+  // הסימניות באינדקס 0 (ימין ב-RTL) כשהן קיימות, ושאר הלשוניות זזות באחד.
+  int get _navTabIndex => _hasBookmarks ? 1 : 0;
+  int get _searchTabIndex => _navTabIndex + 1;
+  int get _pagesTabIndex => _navTabIndex + 2;
+  int get _leftPaneTabCount => _pagesTabIndex + 1;
+
+  void _watchBookBookmarks() {
+    final bloc = context.read<BookmarkBloc?>();
+    if (bloc == null) return;
+    _bookmarkScope = WorkspaceScope.of(context);
+    _hasBookmarks = _hasVisibleBookmarks(bloc.state);
+    _bookmarksSub = bloc.stream.listen(_updateBookBookmarks);
+  }
+
+  bool _hasVisibleBookmarks(BookmarkState state) {
+    final identity = bookIdentity(widget.tab.book);
+    return state.bookmarks.any(
+      (bookmark) =>
+          _bookmarkScope.isVisible(bookmark.workspaceId) &&
+          bookIdentity(bookmark.book) == identity,
+    );
+  }
+
+  void _updateBookBookmarks(BookmarkState state) {
+    if (!mounted) return;
+    final has = _hasVisibleBookmarks(state);
+    if (has == _hasBookmarks) return;
+    final previous = _leftPaneTabController!;
+    final wasShowing = _hasBookmarks && previous.index == 0;
+    setState(() {
+      _hasBookmarks = has;
+      final index = wasShowing ? _navTabIndex : previous.index + (has ? 1 : -1);
+      previous.removeListener(_leftPaneTabControllerListener);
+      _leftPaneTabController = TabController(
+        length: _leftPaneTabCount,
+        vsync: this,
+        initialIndex: index.clamp(0, _leftPaneTabCount - 1),
+        animationDuration: AppMotion.tabSwitch,
+      )..addListener(_leftPaneTabControllerListener);
+      _currentLeftPaneTabIndex = _leftPaneTabController!.index;
+      previous.dispose();
+    });
+    if (NavPanelSearch.shouldMarkActiveTab(
+      context,
+      autoSelected: _searchTabAutoSelected,
+    )) {
+      _searchHost.activeTab = _currentLeftPaneTabIndex;
+    }
+    if (wasShowing) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _focusActiveLeftPaneSearchField();
+      });
     }
   }
 
@@ -1648,8 +1721,14 @@ class _PdfBookScreenState extends State<PdfBookScreen>
         });
 
         final totalPages = document.pages.length;
+        final pendingJump = widget.tab.takePendingPageJump();
+        // בלי זה דפדוף או רענון הבאים היו חוזרים ליעד שקדם לקפיצה.
+        if (pendingJump != null) _lastInitiatedTargetPage = null;
         final initialTargetPage =
-            (_initialPageNumber ?? replacementPage ?? widget.tab.pageNumber)
+            (pendingJump ??
+                    _initialPageNumber ??
+                    replacementPage ??
+                    widget.tab.pageNumber)
                 .clamp(1, totalPages);
         final restoredViewport = _pdfFontReloadViewport.restore(
           document,
@@ -2702,6 +2781,8 @@ class _PdfBookScreenState extends State<PdfBookScreen>
   }) async {
     final controller = widget.tab.pdfViewerController;
     if (!controller.isReady || controller.pageNumber == null) {
+      // הניווט המאוחר גובר על קפיצה שעוד ממתינה.
+      widget.tab.takePendingPageJump();
       _initialPageNumber = pageNumber;
       return;
     }
@@ -4231,6 +4312,7 @@ class _PdfBookScreenState extends State<PdfBookScreen>
     );
     widget.tab.toggleTextViewNotifier.removeListener(_toggleTextViewListener);
     _leftPaneTabController?.dispose();
+    _bookmarksSub?.cancel();
     _searchHost.dispose();
     _openFilterRequest.dispose();
     _pageNumberNotifier.dispose();
@@ -4271,6 +4353,7 @@ class _PdfBookScreenState extends State<PdfBookScreen>
 
   // pdfrx פותח טעינה מחדש באותו מפתח בעמוד ההתחלתי; onDocumentChanged כבר קבע את היעד.
   int? _initialViewerPage(PdfDocument document, PdfViewerController viewer) =>
+      widget.tab.pendingPageJump ??
       _pdfFontReloadViewport.initialPage(document, viewer) ??
       _initialPageNumber;
 
@@ -5121,6 +5204,13 @@ class _PdfBookScreenState extends State<PdfBookScreen>
         children: [
           NavPanelTabHeader(
             controller: _leftPaneTabController!,
+            leadingTab: _hasBookmarks
+                ? (
+                    icon: FluentIcons.bookmark_multiple_24_regular,
+                    iconFilled: null,
+                    label: context.settingsText('סימניות בספר זה'),
+                  )
+                : null,
             tabs: const [
               (
                 icon: OtzariaIcons.list_24_regular,
@@ -5143,8 +5233,25 @@ class _PdfBookScreenState extends State<PdfBookScreen>
             child: TabBarView(
               controller: _leftPaneTabController,
               children: [
+                if (_hasBookmarks)
+                  NavPanelSearchSlot(
+                    key: const ValueKey('bookmarks-navigation'),
+                    index: 0,
+                    child: BookmarkView(
+                      bookFilter: widget.tab.book,
+                      onOpenPosition: (page) => unawaited(_jumpToPage(page)),
+                      onOpened: () {
+                        if (!_leftPaneUsesPushLayout) {
+                          _setLeftPaneVisibility(false);
+                        }
+                      },
+                      useNavigationSearch: true,
+                    ),
+                  ),
+                // מפתחות: הוספת הסימניות בראש לא תעביר מצב בין הלשוניות.
                 NavPanelSearchSlot(
-                  index: 0,
+                  key: const ValueKey('outline-navigation'),
+                  index: _navTabIndex,
                   child: ListenableBuilder(
                     listenable: Listenable.merge([
                       widget.tab.outline,
@@ -5162,7 +5269,8 @@ class _PdfBookScreenState extends State<PdfBookScreen>
                   ),
                 ),
                 NavPanelSearchSlot(
-                  index: 1,
+                  key: const ValueKey('search-navigation'),
+                  index: _searchTabIndex,
                   child: ValueListenableBuilder(
                     valueListenable: widget.tab.documentRef,
                     builder: (context, documentRef, child) => child!,
@@ -5205,7 +5313,8 @@ class _PdfBookScreenState extends State<PdfBookScreen>
                   ),
                 ),
                 NavPanelSearchSlot(
-                  index: 2,
+                  key: const ValueKey('pages-navigation'),
+                  index: _pagesTabIndex,
                   child: ValueListenableBuilder(
                     valueListenable: widget.tab.documentRef,
                     builder: (context, documentRef, child) => child!,
@@ -5218,7 +5327,7 @@ class _PdfBookScreenState extends State<PdfBookScreen>
                       isPaneOpen:
                           _isPdfVisible &&
                           isVisible &&
-                          _currentLeftPaneTabIndex == 2,
+                          _currentLeftPaneTabIndex == _pagesTabIndex,
                     ),
                   ),
                 ),
@@ -5279,12 +5388,8 @@ class _PdfBookScreenState extends State<PdfBookScreen>
         _setRightPaneVisibility(false);
       },
       initialTabIndex: _rightPaneInitialTabIndex,
-      onTabChanged: (index) {
-        if (_currentRightPaneTabIndex == index) return;
-        setState(() {
-          _currentRightPaneTabIndex = index;
-        });
-      },
+      // נקרא רק בזמן פעולה (תפריט הקשר, הוספת הערה, קיצורים) — לא בבנייה.
+      onTabChanged: (index) => _currentRightPaneTabIndex = index,
       openFilterNotifier: _openPdfFilterNotifier,
     );
   }
@@ -5721,7 +5826,7 @@ class _PdfBookScreenState extends State<PdfBookScreen>
 
   Future<void> navigateToUrl(Uri url) async {
     if (await shouldOpenUrl(context, url)) {
-      await launchUrl(url);
+      await launchExternalUrl(url);
     }
   }
 
@@ -6140,14 +6245,12 @@ class _PdfBookScreenState extends State<PdfBookScreen>
         if (value.isNotEmpty && !value.contains(widget.tab.book.title)) {
           displayTitle = '${widget.tab.book.title}, $value';
         }
-        return AppSelectionArea(
-          child: AppTopBarTitle(
-            child: Text(
-              displayTitle,
-              style: AppTopBar.titleStyle(context),
-              textAlign: TextAlign.center,
-              overflow: TextOverflow.ellipsis,
-            ),
+        return AppTopBarTitle(
+          child: Text(
+            displayTitle,
+            style: AppTopBar.titleStyle(context),
+            textAlign: TextAlign.center,
+            overflow: TextOverflow.ellipsis,
           ),
         );
       },

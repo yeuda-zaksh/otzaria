@@ -1,5 +1,17 @@
 import 'dart:async';
 import 'dart:collection';
+
+import 'package:otzaria/search/models/search_engine_types.dart'
+    show HighlightPattern;
+import 'package:otzaria_search/otzaria_text.dart'
+    show
+        UserRegexKind,
+        HighlightMatcher,
+        HighlightMatch,
+        generateHighlightPattern,
+        generateSmartHighlightPattern,
+        splitQueryWords;
+
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -13,17 +25,6 @@ import 'package:otzaria/data/data_providers/user_books_database_holder.dart';
 import 'package:otzaria/utils/many_listener_value_notifier.dart';
 import 'package:otzaria/search/models/search_match_policy.dart';
 import 'package:otzaria/theme/search_highlight_css.dart';
-import 'package:otzaria_search_engine/otzaria_search_engine.dart'
-    show
-        HighlightPattern,
-        HighlightMatcher,
-        HighlightMatch,
-        SemanticLexicalMode,
-        UserRegexKind,
-        UserRegexMatcher,
-        generateHighlightPattern,
-        generateSmartHighlightPattern,
-        splitQueryWords;
 import 'package:otzaria/search/utils/literal_search_pattern.dart'
     show LiteralEdgeCheck, isOverlongSearchQuery, literalEdgeCheck;
 import 'package:otzaria/search/utils/user_regex_query.dart';
@@ -176,12 +177,21 @@ bool isSearchInvisibleUnit(int c) =>
     c == 0x034F ||
     c == 0xFB1E;
 
-final RegExp _searchInvisibles = RegExp(
-  r'[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u034F\uFB1E]',
-);
-
-String removeSearchInvisibles(String text) =>
-    text.replaceAll(_searchInvisibles, '');
+/// כמו `replaceAll` של מחלקת [isSearchInvisibleUnit], בלולאה: נקרא על כל שורה
+/// שהחיפוש בספר מנקה, וב-RegExp זה היה כמחצית מזמן הניקוי.
+String removeSearchInvisibles(String text) {
+  var i = 0;
+  while (i < text.length && !isSearchInvisibleUnit(text.codeUnitAt(i))) {
+    i++;
+  }
+  if (i == text.length) return text;
+  final out = StringBuffer(text.substring(0, i));
+  for (; i < text.length; i++) {
+    final c = text.codeUnitAt(i);
+    if (!isSearchInvisibleUnit(c)) out.writeCharCode(c);
+  }
+  return out.toString();
+}
 
 /// ניקוד וטעמים, בלי מקף, פסק, סוף פסוק ונון הפוכה.
 bool _isAttachedMark(int c) =>
@@ -986,7 +996,7 @@ class _CompiledHighlightPattern {
   final bool allowsCrossLine;
 
   /// שאילתת `/…/`: ההתאמות כולן מהמתאם של המנוע, בלי פרמטרי החיפוש.
-  final UserRegexMatcher? userRegex;
+  final HighlightMatcher? userRegex;
 
   /// רצף מילים של `/…/` יכול להימשך לשורה הבאה, כמו בחיפוש בספרייה.
   final bool userRegexCrossesLines;
@@ -1281,19 +1291,21 @@ _CompiledHighlightPattern? _resolveHighlightPattern(
   }
 
   final compiled = _compileHighlightPattern(
-    querySemantics == SearchQuerySemantics.smart
-        ? generateSmartHighlightPattern(
-            query: searchQuery,
-            lexicalMode: SemanticLexicalMode.fuzzy,
-          )
-        : generateHighlightPattern(
-            query: searchQuery,
-            distance: searchDistance < 0 ? 0 : searchDistance,
-            customSpacing: spacingValues,
-            alternativeWords: alternativeWords,
-            searchOptions: searchOptions,
-            anyOrder: anyOrder,
-          ),
+    HighlightPattern.of(
+      querySemantics == SearchQuerySemantics.smart
+          ? generateSmartHighlightPattern(
+              query: searchQuery,
+              exact: false,
+            )
+          : generateHighlightPattern(
+              query: searchQuery,
+              distance: searchDistance < 0 ? 0 : searchDistance,
+              customSpacing: spacingValues,
+              alternativeWords: alternativeWords,
+              searchOptions: searchOptions,
+              anyOrder: anyOrder,
+            ),
+    ),
   );
 
   _highlightCacheKey = key;
@@ -1458,10 +1470,7 @@ List<_HighlightMatch> _findHighlightMatches(
 }) {
   final userRegex = compiled.userRegex;
   if (userRegex != null) {
-    return userRegex
-        .findMatches(data: data)
-        .map(_HighlightMatch.fromNative)
-        .toList();
+    return userRegex.findMatches(data).map(_HighlightMatch.fromNative).toList();
   }
   if (!matchPolicy.hasStandardWordMatching) {
     if (!isSearchResultLine) return const [];
@@ -1475,7 +1484,7 @@ List<_HighlightMatch> _findHighlightMatches(
   final phraseMatches = matcher != null
       ? matcher
             .findMatches(
-              data: data,
+              data,
               requireTokenBoundaries: requireTokenBoundaries,
             )
             .map(_HighlightMatch.fromNative)
@@ -1515,7 +1524,7 @@ List<_HighlightMatch> _findPerWordHighlightMatches(
   if (matcher != null) {
     return matcher
         .findWordMatches(
-          data: data,
+          data,
           requireTokenBoundaries: requireTokenBoundaries,
         )
         .map(_HighlightMatch.fromNative)
@@ -1657,9 +1666,9 @@ List<_HighlightMatch> _crossLineMatches(
   final rightOffset = leftEnd + 1 - rightStart;
   final result = <_HighlightMatch>[];
   final found =
-      userRegex?.findMatches(data: joined) ??
+      userRegex?.findMatches(joined) ??
       matcher!.findMatches(
-        data: joined,
+        joined,
         requireTokenBoundaries: requireTokenBoundaries,
       );
   for (final match in found) {
@@ -1957,17 +1966,41 @@ List<List<int>> computeHighlightSpans(
     partialWordMatch: partialWordMatch,
     anyOrder: matchPolicy.anyOrder,
   );
-  return [
-    for (final match in matches)
-      if (match.ranges.isEmpty)
-        [match.start, match.end]
-      else
-        [
-          match.start + match.ranges.map((r) => r.start).reduce(min),
-          match.start + match.ranges.map((r) => r.end).reduce(max),
-        ],
-  ];
+  return _highlightSpans(matches);
 }
+
+/// מקבע תבנית חיפוש רגילה עם אפשרויות מילה לכל סריקת הגיבוי בספר.
+List<List<int>> Function(String) prepareInBookHighlightSpanMatcher(
+  String searchQuery, {
+  required Map<String, Map<String, bool>> searchOptions,
+  required int searchDistance,
+}) {
+  final compiled = _resolveHighlightPattern(
+    searchQuery,
+    searchOptions,
+    const {},
+    const {},
+    searchDistance,
+    false,
+  );
+  if (compiled == null) return (_) => [];
+  return (line) => line.isEmpty
+      ? []
+      : _highlightSpans(
+          _matchesWithHighlightPattern(line, searchQuery, compiled),
+        );
+}
+
+List<List<int>> _highlightSpans(List<_HighlightMatch> matches) => [
+  for (final match in matches)
+    if (match.ranges.isEmpty)
+      [match.start, match.end]
+    else
+      [
+        match.start + match.ranges.map((r) => r.start).reduce(min),
+        match.start + match.ranges.map((r) => r.end).reduce(max),
+      ],
+];
 
 List<_HighlightMatch> _computeHighlightMatches(
   String data,
@@ -1994,6 +2027,26 @@ List<_HighlightMatch> _computeHighlightMatches(
     querySemantics: matchPolicy.querySemantics,
   );
   if (compiled == null) return const [];
+  return _matchesWithHighlightPattern(
+    data,
+    searchQuery,
+    compiled,
+    matchPolicy: matchPolicy,
+    isSearchResultLine: isSearchResultLine,
+    partialWordMatch: partialWordMatch,
+    isFuzzy: isFuzzy,
+  );
+}
+
+List<_HighlightMatch> _matchesWithHighlightPattern(
+  String data,
+  String searchQuery,
+  _CompiledHighlightPattern compiled, {
+  SearchMatchPolicy matchPolicy = SearchMatchPolicy.standard,
+  bool isSearchResultLine = false,
+  bool partialWordMatch = false,
+  bool isFuzzy = false,
+}) {
   final requireTokenBoundaries = [
     for (final eligible in compiled.boundaryEligible)
       eligible && !partialWordMatch,
@@ -2754,7 +2807,7 @@ Map<int, List<String>> withHolyNameAlternatives(
   );
   if (!mentioned) return alternativeWords;
   Map<int, List<String>>? result;
-  final words = splitQueryWords(query: query);
+  final words = splitQueryWords(query);
   for (var i = 0; i < words.length; i++) {
     final existing = alternativeWords[i] ?? const <String>[];
     final added = <String>{

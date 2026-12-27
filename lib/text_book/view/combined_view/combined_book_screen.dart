@@ -21,7 +21,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart'
-    show ValueListenable, ValueNotifier, listEquals;
+    show ValueListenable, ValueNotifier, listEquals, setEquals;
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kPrimaryMouseButton;
 import 'package:flutter/material.dart';
@@ -1040,6 +1040,9 @@ class _CombinedViewState extends State<CombinedView> {
 
   bool _didRequestInitialFocus = false;
 
+  /// הקורא הוסתר בהמתנה לציוני המפרשים ([InitialLinksCover]), שחוסמת בו פוקוס.
+  bool _wasAwaitingInitialLinks = false;
+
   bool _isSelectionPointerDown = false;
   bool _pointerDownInCommentaryCard = false;
   bool _needsSelectionAreaRefreshOnPointerUp = false;
@@ -1593,7 +1596,7 @@ class _CombinedViewState extends State<CombinedView> {
 
   // בניית תפריט קונטקסט לאינדקס ספציפי של פסקה
   List<AppContextMenuEntry> _buildContextMenuForIndex(
-    TextBookLoaded state,
+    TextBookLoaded itemState,
     int paragraphIndex,
     BuildContext menuContext,
     String? selectedText,
@@ -1601,6 +1604,11 @@ class _CombinedViewState extends State<CombinedView> {
     TextRange? lineRange,
     RenderObject? reportRoot,
   }) {
+    // הפריט נשמר גם כששדות שרק התפריט קורא השתנו: קוראים את המצב העדכני.
+    final state = switch (_textBookBloc.state) {
+      final TextBookLoaded current => current,
+      _ => itemState,
+    };
     // מצב תצוגה מקדימה — תפריט מינימלי
     if (widget.isPreviewMode || _hasLocalCorrections) {
       return [
@@ -1679,24 +1687,25 @@ class _CombinedViewState extends State<CombinedView> {
         paragraphIndex,
         endIndex: section?.end,
       );
+      final paragraph = paragraphCommentators(
+        availableCommentators: state.availableCommentators,
+        content: state.content,
+        bookNotes: state.bookNotes,
+        paragraphIndex: paragraphIndex,
+        endIndex: section?.end,
+        linksByLine: state.linksByLine,
+        queriedCommentators: isLoading
+            ? const <String>[]
+            : _paragraphCommentatorsCache.value(
+                state.book,
+                paragraphIndex,
+                endIndex: section?.end,
+              ),
+      );
       return buildCommentatorsContextMenuChildren(
         sortOrder: context.read<SettingsBloc>().state.bookSortOrder,
         getActiveCommentators: () => selection.current,
-        availableCommentators: paragraphCommentators(
-          availableCommentators: state.availableCommentators,
-          content: state.content,
-          bookNotes: state.bookNotes,
-          paragraphIndex: paragraphIndex,
-          endIndex: section?.end,
-          linksByLine: state.linksByLine,
-          queriedCommentators: isLoading
-              ? const <String>[]
-              : _paragraphCommentatorsCache.value(
-                  state.book,
-                  paragraphIndex,
-                  endIndex: section?.end,
-                ),
-        ),
+        availableCommentators: paragraph.commentators,
         commentatorGroups: state.commentatorGroups,
         previewLinksByCommentator: isLoading
             ? const {}
@@ -1710,6 +1719,8 @@ class _CombinedViewState extends State<CombinedView> {
                   endIndex: section?.end,
                 ),
               ),
+        previewNotes: paragraph.notes,
+        notesProtection: state.protection,
         displayProfile: state.commentaryDisplayProfile,
         maxFontSize: widget.textSize,
         linksLoading: state.linksLoading || isLoading,
@@ -1839,9 +1850,7 @@ class _CombinedViewState extends State<CombinedView> {
         removePunctuation: state.commentaryRemovePunctuation,
         maxFontSize: widget.textSize,
         openPaneEntry: showOpenLinksPaneEntry
-            ? buildOpenLinksPaneEntry(
-                onTap: openLinksPane,
-              )
+            ? buildOpenLinksPaneEntry(onTap: openLinksPane)
             : null,
         onOpenLink: (link) => openLinkTarget(link, _openTab),
       );
@@ -2083,7 +2092,15 @@ class _CombinedViewState extends State<CombinedView> {
             sourceLine: text,
             notes: loaded.bookNotes.notesAt(index),
           )
-        : text;
+        : loaded == null
+        ? text
+        : withLinkAnchorMarkersForCopy(
+            text: text,
+            index: index,
+            state: loaded,
+            copyProfile: copyProfile,
+            styleIndexByCommentator: _anchorStyles(loaded),
+          );
 
     await copyParagraphToClipboard(
       processedText: copyProfile == null
@@ -2095,6 +2112,7 @@ class _CombinedViewState extends State<CombinedView> {
       headerBook: loaded?.book,
       bookContent: loaded?.content,
       isLineLoaded: loaded?.isContentLineLoaded,
+      tableOfContents: loaded?.tableOfContents,
       fontFamily: settingsState.fontFamily,
       fontSize: widget.textSize,
       plainTextOnly: plainTextOnly,
@@ -2457,7 +2475,14 @@ class _CombinedViewState extends State<CombinedView> {
     if (_navigationKeys.isRepeat(event)) {
       tab.lines.withoutHistory(() => notifier.value++);
     } else {
+      final epoch = tab.lines.navigationEpoch.value;
       notifier.value++;
+      // לחיצה שרק בחרה קטע לא התחילה ניווט. הצעד הבא ישמור נקודת חזרה.
+      if ((notifier == tab.navNextSegmentNotifier ||
+              notifier == tab.navPreviousSegmentNotifier) &&
+          epoch == tab.lines.navigationEpoch.value) {
+        _navigationKeys.forget(event.logicalKey);
+      }
     }
     return KeyEventResult.handled;
   }
@@ -3007,6 +3032,29 @@ class _CombinedViewState extends State<CombinedView> {
     );
   }
 
+  /// [previous] עם שדות [current] שהפריטים אינם קוראים בבנייתם: שדות של
+  /// תפריט ההקשר, שקורא את המצב העדכני בפתיחתו, הכותרת הנוכחית, שמתעדכנת
+  /// בגלילה ונקראת רק מה-bloc, ושדות שמשנים שורות בודדות ([buildOuterList]
+  /// בונה מחדש רק את הפריטים שלהן).
+  static TextBookLoaded _withLineScopedFields(
+    TextBookLoaded previous,
+    TextBookLoaded current,
+  ) => previous.copyWith(
+    linksLoading: current.linksLoading,
+    commentatorGroups: current.commentatorGroups,
+    availableCommentators: current.availableCommentators,
+    unresolvedCommentators: current.unresolvedCommentators,
+    commentatorsLoaded: current.commentatorsLoaded,
+    commentatorsLoadSucceeded: current.commentatorsLoadSucceeded,
+    rareCommentators: current.rareCommentators,
+    currentTitle: current.currentTitle,
+    activeCommentators: current.activeCommentators,
+    divineNames: current.divineNames,
+    shownCommentators: current.shownCommentators,
+    // משנה רק את הרוחב; השורות מתאימות את עצמן בפריסה.
+    showLeftPane: current.showLeftPane,
+  );
+
   Widget buildOuterList(
     TextBookLoaded state,
     Map<int, List<PersonalNote>> noteMap,
@@ -3020,14 +3068,41 @@ class _CombinedViewState extends State<CombinedView> {
         previous.viewport != _viewportHeight ||
         !identical(previous.state.links, state.links) ||
         !identical(previous.state.linksByLine, state.linksByLine) ||
-        !identical(
-          previous.state.availableCommentators,
-          state.availableCommentators,
-        ) ||
         !identical(previous.state.tableOfContents, state.tableOfContents) ||
         !identical(previous.state.loadedLineFlags, state.loadedLineFlags) ||
-        shouldRebuildIgnoringSelection(previous.state, state)) {
+        shouldRebuildIgnoringSelection(
+          _withLineScopedFields(previous.state, state),
+          state,
+        )) {
       _readerItems.clear();
+    } else {
+      final before = previous.state;
+      final marksChanged =
+          !identical(before.divineNames, state.divineNames) ||
+          !setEquals(before.shownCommentators, state.shownCommentators);
+      final cardChanged = !listEquals(
+        before.activeCommentators,
+        state.activeCommentators,
+      );
+      bool lineChanged(int line) =>
+          !listEquals(
+            before.divineNames.spansAt(line),
+            state.divineNames.spansAt(line),
+          ) ||
+          !listEquals(
+            before.bodyAnchorLinksAt(line),
+            state.bodyAnchorLinksAt(line),
+          );
+      // כרטיס המפרשים מוצג רק בפריט נבחר; שמות קודש ועוגנים — בשורה שלהם.
+      _readerItems.removeWhere(
+        (item, cached) =>
+            cardChanged && cached.selected.isNotEmpty ||
+            marksChanged &&
+                Iterable.generate(
+                  layout.lineCountOf(item),
+                  (i) => layout.firstLineOf(item) + i,
+                ).any(lineChanged),
+      );
     }
     _readerItemsInputs = (
       state: state,
@@ -3389,7 +3464,8 @@ class _CombinedViewState extends State<CombinedView> {
                   }
                   _selectParagraphForContextMenu(line);
                   if (widget.showCommentaryAsExpansionTiles &&
-                      _hasCommentaries(state, line)) {
+                      selection is TextBookLoaded &&
+                      _hasCommentaries(selection, line)) {
                     _revealCommentaryCardBelow(line);
                   }
                 },
@@ -3446,10 +3522,75 @@ class _CombinedViewState extends State<CombinedView> {
                 // הטקסט הנבחר נקרא בפתיחת התפריט; האזנה אליו בנתה מחדש את
                 // שכבת התפריט של כל שורה גלויה בכל שינוי בבחירה.
                 child: _ChildBuilder(
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      return BlocBuilder<SettingsBloc, SettingsState>(
-                        builder: (context, settingsState) {
+                  child: BlocBuilder<SettingsBloc, SettingsState>(
+                    buildWhen: _shouldRebuildLineForSettings,
+                    builder: (context, settingsState) {
+                      final lineContext = _readerLineContext(
+                        state,
+                        settingsState,
+                        noteMap,
+                      );
+                      final content = isMultiLine
+                          ? _buildMultiLineItem(
+                              itemContext,
+                              itemLines,
+                              state,
+                              lineContext,
+                              settingsState,
+                              noteMap,
+                              commentaryAfter:
+                                  widget.showCommentaryAsExpansionTiles &&
+                                      isSelected &&
+                                      _hasCommentaries(
+                                        state,
+                                        selectedLineIndex,
+                                      )
+                                  ? selectedLineIndex
+                                  : null,
+                            )
+                          : ReaderLineBlock(
+                              lineIndex: primaryLineIndex,
+                              child: _lineTextWidget(
+                                buildReaderLineSpec(
+                                  primaryLineIndex,
+                                  lineContext,
+                                ),
+                                state,
+                                notesForLine,
+                              ),
+                            );
+                      // שומרים מקום לטקסט שטרם נטען בלי להסתיר תוכן נלווה.
+                      final text = segment?.isLoaded == false
+                          ? ConstrainedBox(
+                              constraints: BoxConstraints(
+                                minHeight:
+                                    widget.textSize *
+                                    settingsState.lineHeightForBook(
+                                      state.lineHeight,
+                                    ),
+                              ),
+                              child: content,
+                            )
+                          : content;
+                      // הסמן עוטף את עמודת הטקסט, כדי שיהיה צמוד אליה גם
+                      // כשהיא ממורכזת וצרה מהפריט.
+                      final column = _withSelectionGutter(
+                        isMultiLine: isMultiLine,
+                        isSelected: isSelected,
+                        selectedLines: selectedLines,
+                        joins: joins,
+                        color: theme.colorScheme.primary,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            vertical: 2.0,
+                          ),
+                          child: text,
+                        ),
+                      );
+                      // שינוי רוחב (חלונית הצד, גודל החלון) עוטף מחדש את אותה
+                      // עמודה בלי לבנות את השורה מחדש.
+                      return LayoutBuilder(
+                        builder: (context, constraints) {
                           // בתצוגה מקדימה הרוחב הזמין הוא של החלונית, לא של
                           // אזור קריאה — הגבלת רוחב הטקסט הייתה מצרה אותו שוב.
                           final textMaxWidth = widget.isPreviewMode
@@ -3458,68 +3599,6 @@ class _CombinedViewState extends State<CombinedView> {
                                   setting: settingsState.textMaxWidth,
                                   availableWidth: constraints.maxWidth,
                                 );
-                          final lineContext = _readerLineContext(
-                            state,
-                            settingsState,
-                            noteMap,
-                          );
-                          final content = isMultiLine
-                              ? _buildMultiLineItem(
-                                  itemContext,
-                                  itemLines,
-                                  state,
-                                  lineContext,
-                                  settingsState,
-                                  noteMap,
-                                  commentaryAfter:
-                                      widget.showCommentaryAsExpansionTiles &&
-                                          isSelected &&
-                                          _hasCommentaries(
-                                            state,
-                                            selectedLineIndex,
-                                          )
-                                      ? selectedLineIndex
-                                      : null,
-                                )
-                              : ReaderLineBlock(
-                                  lineIndex: primaryLineIndex,
-                                  child: _lineTextWidget(
-                                    buildReaderLineSpec(
-                                      primaryLineIndex,
-                                      lineContext,
-                                    ),
-                                    state,
-                                    notesForLine,
-                                  ),
-                                );
-                          // שומרים מקום לטקסט שטרם נטען בלי להסתיר תוכן נלווה.
-                          final text = segment?.isLoaded == false
-                              ? ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    minHeight:
-                                        widget.textSize *
-                                        settingsState.lineHeightForBook(
-                                          state.lineHeight,
-                                        ),
-                                  ),
-                                  child: content,
-                                )
-                              : content;
-                          // הסמן עוטף את עמודת הטקסט, כדי שיהיה צמוד אליה גם
-                          // כשהיא ממורכזת וצרה מהפריט.
-                          final column = _withSelectionGutter(
-                            isMultiLine: isMultiLine,
-                            isSelected: isSelected,
-                            selectedLines: selectedLines,
-                            joins: joins,
-                            color: theme.colorScheme.primary,
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                vertical: 2.0,
-                              ),
-                              child: text,
-                            ),
-                          );
                           return textMaxWidth > 0
                               ? Center(
                                   child: ConstrainedBox(
@@ -3803,10 +3882,7 @@ class _CombinedViewState extends State<CombinedView> {
         ?.itemLeadingEdge;
     final place =
         _commentaryRevealPlace ??
-        (
-          sourceTop: leading == null ? -1.0 : leading * height,
-          height: height,
-        );
+        (sourceTop: leading == null ? -1.0 : leading * height, height: height);
     // גובה השלד זמני: גלילה בשבילו מקפיצה את הפסקה וחוזרת. ממתינים לשינוי
     // הגובה בסוף הטעינה, אלא אם תחילת הכרטיס מחוץ למסך או בסוף הספר.
     if (!_commentaryRevealAtEnd &&
@@ -3914,32 +3990,50 @@ class _CombinedViewState extends State<CombinedView> {
     ),
   );
 
+  static bool _shouldRebuildLineForSettings(
+    SettingsState previous,
+    SettingsState current,
+  ) {
+    if (previous.sidebarWidth == current.sidebarWidth &&
+        previous.commentaryPaneWidth == current.commentaryPaneWidth) {
+      return true;
+    }
+    // רוחב החלוניות מגיע לשורות דרך אילוצי הפריסה.
+    return previous.copyWith(
+          sidebarWidth: current.sidebarWidth,
+          commentaryPaneWidth: current.commentaryPaneWidth,
+        ) !=
+        current;
+  }
+
   /// כותרות נושא/פרשה שמוזרקות מעל השורה, ברוחב עמודת הטקסט.
   Widget _buildSectionHeadings(
     TextBookLoaded state,
     List<InlineSectionHeading> headings,
   ) {
-    return LayoutBuilder(
-      builder: (context, constraints) =>
-          BlocBuilder<SettingsBloc, SettingsState>(
-            builder: (context, settingsState) {
-              final textMaxWidth = widget.isPreviewMode
-                  ? 0.0
-                  : resolveTextColumnMaxWidth(
-                      setting: settingsState.textMaxWidth,
-                      availableWidth: constraints.maxWidth,
-                    );
-              final text = _sectionHeadingsText(state, settingsState, headings);
-              return textMaxWidth > 0
-                  ? Center(
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(maxWidth: textMaxWidth),
-                        child: text,
-                      ),
-                    )
-                  : text;
-            },
-          ),
+    return BlocBuilder<SettingsBloc, SettingsState>(
+      buildWhen: _shouldRebuildLineForSettings,
+      builder: (context, settingsState) {
+        final text = _sectionHeadingsText(state, settingsState, headings);
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final textMaxWidth = widget.isPreviewMode
+                ? 0.0
+                : resolveTextColumnMaxWidth(
+                    setting: settingsState.textMaxWidth,
+                    availableWidth: constraints.maxWidth,
+                  );
+            return textMaxWidth > 0
+                ? Center(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: textMaxWidth),
+                      child: text,
+                    ),
+                  )
+                : text;
+          },
+        );
+      },
     );
   }
 
@@ -4048,12 +4142,7 @@ class _CombinedViewState extends State<CombinedView> {
     List<PersonalNote> notesForLine,
   ) {
     final rawText = widget.data[lineIndex];
-    var data = _decorateReaderLine(
-      rawText,
-      lineIndex,
-      state,
-      settingsState,
-    );
+    var data = _decorateReaderLine(rawText, lineIndex, state, settingsState);
     // סמן חלוקה (אות/סעיף) — תוכן גלוי, אחרי סמני העוגן.
     data = decorateSectionSource(
       html: data,
@@ -4172,6 +4261,14 @@ class _CombinedViewState extends State<CombinedView> {
         _ => false,
       },
     );
+    if (awaitingInitialLinks) {
+      _wasAwaitingInitialLinks = true;
+    } else if (_wasAwaitingInitialLinks) {
+      _wasAwaitingInitialLinks = false;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _focusReaderAfterInitialLinks(),
+      );
+    }
     return InitialLinksCover(
       awaiting: awaitingInitialLinks,
       child: LineScrollScope(
@@ -4179,6 +4276,25 @@ class _CombinedViewState extends State<CombinedView> {
         child: buildKeyboardListener(bloc),
       ),
     );
+  }
+
+  /// הכיסוי חוסם פוקוס: לאחר החשיפה ממקדים את הקורא רק אם הפוקוס עדיין
+  /// חונה על מסך הספר העוטף, והמשתמש לא עבר לשדה, לטאב או לחלון אחר.
+  void _focusReaderAfterInitialLinks() {
+    if (!mounted ||
+        !AppWindowKeys.isActiveWindow(context) ||
+        widget.isPreviewMode ||
+        _focusNode.hasFocus ||
+        !_focusNode.canRequestFocus) {
+      return;
+    }
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary == null ||
+        primary is FocusScopeNode ||
+        !_focusNode.ancestors.contains(primary)) {
+      return;
+    }
+    _focusNode.requestFocus();
   }
 
   String get _correctionTabId =>

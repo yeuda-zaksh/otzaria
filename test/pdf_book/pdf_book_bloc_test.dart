@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:otzaria/search/models/search_engine_types.dart';
+
 import 'package:bloc/bloc.dart';
 import 'package:bloc_test/bloc_test.dart';
 import 'package:flutter/material.dart';
@@ -22,8 +24,6 @@ import 'package:otzaria/settings/engine/settings_repository.dart';
 import 'package:otzaria/settings/services/per_book_settings_service.dart';
 import 'package:otzaria/tabs/models/pdf_tab.dart';
 import 'package:path/path.dart' as path;
-import 'package:otzaria_search_engine/otzaria_search_engine.dart'
-    show SearchScope;
 import 'package:pdfrx/pdfrx.dart';
 
 // ─── fakes ───────────────────────────────────────────────────────────────────
@@ -420,6 +420,31 @@ void main() {
         act: (b) => b.add(event),
         expect: () => [],
       );
+    }
+
+    // #4278 ("הדף ממש קופץ ... כאשר מגדילים את הדף"): pdfrx פותח את הספר
+    // בהתאמה לרוחב (כאן 2.05) לפני Loaded, וה-state נשאר על 1.0 עד תזוזה
+    // ראשונה. "הגדל" הראשון חושב מ-1.0 — הדף הוקטן ל-1.1 וקפץ הצידה.
+    for (final (event, factor) in <(PdfBookEvent, double)>[
+      (const ZoomIn(), 1.1),
+      (const ZoomOut(), 1 / 1.1),
+    ]) {
+      test('$event הראשון אחרי הפתיחה יוצא מהזום שעל המסך', () async {
+        final tab = _tab();
+        final controller = _ReadyPdfViewerController();
+        tab.pdfViewerController = controller;
+        final bloc = _makeBloc(tab);
+        addTearDown(bloc.close);
+        bloc.seed(_loaded(zoom: 1.0));
+
+        await _addAndAwaitState(bloc, event);
+
+        expect(controller.lastZoom, closeTo(2.05 * factor, 1e-9));
+        expect(
+          (bloc.state as PdfBookLoaded).zoom,
+          closeTo(2.05 * factor, 1e-9),
+        );
+      });
     }
 
     blocTest<PdfBookBloc, PdfBookState>(
