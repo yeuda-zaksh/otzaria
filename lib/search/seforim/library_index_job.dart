@@ -230,7 +230,8 @@ LibraryIndexNeeds _needsOf(
   final stale = {
     for (final MapEntry(:key, :value) in books.entries)
       if ((value as List).first != hashes[int.parse(key)]) int.parse(key),
-    ..._renumberedBooks(payload, db),
+    // a job of this database marked these books in its first commit
+    if (!checked) ..._renumberedBooks(payload, db),
   };
   final toWrite = {
     for (final id in hashes.keys)
@@ -338,9 +339,8 @@ class LibraryIndexSource extends SeforimSqlDb {
     (id, v) => MapEntry(id, v.$2),
   );
 
-  /// Footnotes are parts of their lines here, not lines of their own.
   @override
-  Map<int, int> bookLineCounts() =>
+  Map<int, int> ownBookLineCounts() =>
       _lineTable.map((id, v) => MapEntry(id, v.$1));
 
   @override
@@ -352,15 +352,15 @@ class LibraryIndexSource extends SeforimSqlDb {
     if (ours.length == _bookIds.length) return ours.toList();
     return [
       ...ours,
-      for (final id in super.catalogBookOrder())
-        if (!isVirtualId(id) && !ours.contains(id)) id,
+      for (final id in super.ownBookOrder())
+        if (!ours.contains(id)) id,
     ];
   }();
 
   @override
-  List<int> catalogBookOrder() => _order;
+  List<int> ownBookOrder() => _order;
 
-  /// [catalogBookOrder] as the engine stamps it in the payload.
+  /// [ownBookOrder] as the engine stamps it in the payload.
   late final String orderStamp = _fnv(_order).toRadixString(16);
 
   static int _fnv(List<int> values) {
@@ -397,6 +397,7 @@ class LibraryIndexJob {
 
   /// [build]: also does the work of [LibraryIndexNeeds.build]; without it the
   /// job ends there with nothing written. [onProgress] counts books.
+  /// [onBooksWritten]: a build committed some of its books.
   /// [onCommitted]: every book is written; a merge may still run.
   static LibraryIndexJob start({
     required String dbPath,
@@ -406,6 +407,7 @@ class LibraryIndexJob {
     required bool build,
     bool economy = false,
     void Function(IndexBuildProgress progress)? onProgress,
+    void Function()? onBooksWritten,
     void Function()? onCommitted,
   }) {
     final job = LibraryIndexJob._(calloc<Uint8>(3))..economy = economy;
@@ -426,6 +428,8 @@ class LibraryIndexJob {
       switch (message) {
         case final IndexBuildProgress progress:
           onProgress?.call(progress);
+        case _JobEvent.booksWritten:
+          onBooksWritten?.call();
         case _JobEvent.committed:
           onCommitted?.call();
         case _JobEvent.databaseReleased:
@@ -449,7 +453,7 @@ class LibraryIndexJob {
           options: options,
           order: order,
           build: build,
-          buildLinesPerCommit: _buildLinesPerCommit,
+          buildLinesPerCommit: buildLinesPerCommit,
         ),
       ),
       onExit: port.sendPort,
@@ -496,6 +500,8 @@ class LibraryIndexJob {
   }
 
   /// Lines per commit of a build: what an interruption can lose.
+  @visibleForTesting
+  static int buildLinesPerCommit = _buildLinesPerCommit;
   static const _buildLinesPerCommit = 200000;
 
   static const _cancelByte = 0, _pauseByte = 1, _economyByte = 2;
@@ -526,7 +532,7 @@ class LibraryIndexJob {
   set economy(bool value) => _set(_economyByte, value);
 }
 
-enum _JobEvent { committed, databaseReleased }
+enum _JobEvent { booksWritten, committed, databaseReleased }
 
 typedef _JobArguments = ({
   int control,
@@ -627,13 +633,14 @@ class _JobRun {
       // half-way stays a build, or an update
       payload[_database] = _stage == IndexBuildStage.indexing ? '' : '-';
       _commit(index, payload);
+      final builds = _stage == IndexBuildStage.indexing;
       final report = updateChangedBooks(
         index,
         db,
+        // the engine logs after each of its commits
+        log: builds ? (_) => _send(_JobEvent.booksWritten) : null,
         cancelled: _cancelled,
-        linesPerCommit: _stage == IndexBuildStage.indexing
-            ? _a.buildLinesPerCommit
-            : 20000,
+        linesPerCommit: builds ? _a.buildLinesPerCommit : 20000,
       );
       if (!report.applicable) throw StateError(report.reason);
       db.release();

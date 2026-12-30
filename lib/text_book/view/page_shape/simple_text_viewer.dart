@@ -1024,20 +1024,16 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
         context.read<PersonalNotesBloc>().state.locatedNotes,
       );
       if (notes.isEmpty) return;
-      LinkPreviewOverlay.showContent(
+      showPersonalNotesPreview(
         context,
+        notes: notes,
         globalPosition: globalPosition,
         hoverMode: hoverMode,
-        contentScrolls: true,
-        contentBuilder: (_) => PersonalNotesListView(
-          notes: notes,
-          maxHeight: 220,
-          onLinkTap: (url) => openNoteLink(
-            context,
-            url,
-            notes.first.bookId,
-            (line, {note}) => _lines?.scrollToLine(line - 1),
-          ),
+        onLinkTap: (url) => openNoteLink(
+          context,
+          url,
+          notes.first.bookId,
+          (line, {note}) => _lines?.scrollToLine(line - 1),
         ),
       );
       return;
@@ -2897,6 +2893,8 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
                 endIndex: section?.end,
               ),
             ),
+      onOpenLink: (link) =>
+          openLinkTarget(link, (tab) => widget.openBookCallback(tab)),
       previewNotes: paragraph.notes,
       notesProtection: state.protection,
       displayProfile: state.commentaryDisplayProfile,
